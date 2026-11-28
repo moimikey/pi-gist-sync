@@ -15,6 +15,7 @@ export type ErrorCode =
   | "BAD_PASSPHRASE"
   | "CONFLICT"
   | "ABORTED"
+  | "BAD_CONFIG"
   | "SECRET_BLOCKED";
 
 export class GistSyncError extends Error {

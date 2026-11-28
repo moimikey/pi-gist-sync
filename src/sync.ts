@@ -1199,6 +1199,9 @@ async function init(
   opts: { gistId?: string; confirmForeign?: (owner: string | undefined) => Promise<boolean> },
 ): Promise<InitResult> {
   const config = await loadConfig(env.agentDir);
+  // Read before any remote call: a corrupt state file must fail here, not after `create` has made a gist
+  // whose id would never be saved.
+  const previous = await loadState(env.agentDir);
   const wanted = opts.gistId?.trim();
   let snapshot: GistSnapshot;
   let created = false;
@@ -1224,7 +1227,6 @@ async function init(
     snapshot = await env.client.create(DESCRIPTION, { [MANIFEST_FILE]: serializeManifest(placeholder) });
     created = true;
   }
-  const previous = await loadState(env.agentDir);
   if (previous && previous.gistId !== snapshot.id) await clearState(env.agentDir);
   await saveConfig(env.agentDir, { ...config, gistId: snapshot.id });
   return { gistId: snapshot.id, gistUrl: snapshot.htmlUrl, created };

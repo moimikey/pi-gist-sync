@@ -289,6 +289,41 @@ describe("init and unlink", () => {
     assert.equal(fake.log.filter((e) => e.op === "create").length, 1);
   });
 
+  it("refuses a corrupt state or config before creating a gist, so no orphan is left", async () => {
+    for (const name of [STATE_FILE, CONFIG_FILE]) {
+      const fake = createFake();
+      const a = await machine(fake);
+      await writeFile(join(a.dir, name), "{not json");
+      await rejectsWith(sync.init(a.env, {}), "BAD_CONFIG", name === STATE_FILE ? /gist-sync\.state\.json/ : /gist-sync\.json is/);
+      assert.deepEqual(fake.log, [], name);
+      assert.equal(await readFile(join(a.dir, name), "utf8"), "{not json", name);
+    }
+  });
+
+  it("refuses to push, pull or report status on a corrupt state file without any gist write", async () => {
+    const { fake, a } = await pair();
+    await put(a.dir, { "AGENTS.md": "x\n" });
+    await sync.push(a.env, {});
+    await writeFile(join(a.dir, STATE_FILE), "{not json");
+    const before = fake.updates().length;
+    await rejectsWith(sync.push(a.env, {}), "BAD_CONFIG");
+    await rejectsWith(sync.pull(a.env, {}), "BAD_CONFIG");
+    await rejectsWith(sync.status(a.env), "BAD_CONFIG");
+    assert.equal(fake.updates().length, before);
+    assert.equal(await readFile(join(a.dir, STATE_FILE), "utf8"), "{not json");
+  });
+
+  it("unlink needs a readable config: a corrupt one fails and both files stay as they were", async () => {
+    const { a } = await pair();
+    await put(a.dir, { "AGENTS.md": "x\n" });
+    await sync.push(a.env, {});
+    const state = await readFile(join(a.dir, STATE_FILE), "utf8");
+    await writeFile(join(a.dir, CONFIG_FILE), "{not json");
+    await rejectsWith(sync.unlink(a.env), "BAD_CONFIG");
+    assert.equal(await readFile(join(a.dir, CONFIG_FILE), "utf8"), "{not json");
+    assert.equal(await readFile(join(a.dir, STATE_FILE), "utf8"), state);
+  });
+
   it("drops the sync state when switching to a different gist", async () => {
     const { fake, a, gistId } = await pair();
     await put(a.dir, { "AGENTS.md": "x\n" });

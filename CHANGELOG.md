@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+
+- A `gist-sync.json` that is not valid JSON, is not a JSON object, or has an invalid `gistId`, and a `gist-sync.state.json` that is unreadable or has an invalid shape, now stop the command with `BAD_CONFIG` and are left untouched. They used to read as empty, which dropped the linked `gistId` (so `init` would create a second gist), let `roots add` overwrite the file with defaults, and turned every file into a conflict when the state was lost. `init` reads the state before it creates a gist. Other config fields still fall back to their defaults one by one. The `checkOnStart` probe swallows the error like any other, so a corrupt config turns it off silently until the next command reports it.
+
 ### Added
 
 - Configurable roots for syncing selected files outside the agent dir under `@name/` paths. Root mappings stay local, and every pulled root file is approval-gated with its destination shown.

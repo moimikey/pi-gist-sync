@@ -23,6 +23,7 @@ import {
   saveState,
   STATE_FILE,
 } from "../src/config.ts";
+import { GistSyncError } from "../src/types.ts";
 import type { SyncState } from "../src/types.ts";
 
 const roots: string[] = [];
@@ -116,7 +117,6 @@ test("loadConfig falls back per field on invalid types", async () => {
   await writeFile(
     join(dir, CONFIG_FILE),
     JSON.stringify({
-      gistId: 42,
       include: "settings.json",
       exclude: ["ok/**", 7],
       credentials: "plaintext",
@@ -137,16 +137,42 @@ test("loadConfig falls back per field on invalid types", async () => {
   assert.deepEqual(cfg.exclude, ["a"]);
 });
 
-test("loadConfig ignores unknown fields and survives garbage files", async () => {
+test("loadConfig ignores unknown fields", async () => {
   const dir = await tempDir();
   await writeFile(join(dir, CONFIG_FILE), JSON.stringify({ surprise: 1, gistId: "g" }));
   const cfg = await loadConfig(dir);
   assert.equal(cfg.gistId, "g");
   assert.equal("surprise" in cfg, false);
+});
 
+test("loadConfig refuses an unreadable config instead of dropping gistId", async () => {
+  const dir = await tempDir();
   for (const garbage of ["{not json", "[]", "null", "17", ""]) {
     await writeFile(join(dir, CONFIG_FILE), garbage);
-    assert.deepEqual(await loadConfig(dir), defaultConfig(), garbage);
+    await assert.rejects(loadConfig(dir), (err: unknown) => err instanceof GistSyncError && err.code === "BAD_CONFIG", garbage);
+    assert.equal(await readFile(join(dir, CONFIG_FILE), "utf8"), garbage, "the file is left untouched");
+  }
+});
+
+test("loadConfig and loadState treat a missing file as a first run", async () => {
+  const dir = await tempDir();
+  assert.deepEqual(await loadConfig(dir), defaultConfig());
+  assert.equal(await loadState(dir), undefined);
+});
+
+test("a config or state path that cannot be read is refused, not read as a first run", async () => {
+  for (const [name, load] of [[CONFIG_FILE, loadConfig], [STATE_FILE, loadState]] as const) {
+    const dir = await tempDir();
+    await mkdir(join(dir, name));
+    await assert.rejects(load(dir), (err: unknown) => err instanceof GistSyncError && err.code === "BAD_CONFIG" && err.message.includes("nothing was changed"), name);
+  }
+});
+
+test("loadConfig refuses a wrong-typed gistId instead of unlinking", async () => {
+  const dir = await tempDir();
+  for (const gistId of [5, "", null, ["g"]]) {
+    await writeFile(join(dir, CONFIG_FILE), JSON.stringify({ gistId }));
+    await assert.rejects(loadConfig(dir), (err: unknown) => err instanceof GistSyncError && err.code === "BAD_CONFIG", String(gistId));
   }
 });
 
@@ -226,11 +252,12 @@ test("state keeps the signed pin only when it is exactly true", async () => {
   assert.equal("signed" in ((await loadState(dir)) ?? {}), false);
 });
 
-test("loadState rejects malformed state as undefined", async () => {
+test("loadState refuses malformed state instead of treating it as a first run", async () => {
   const dir = await tempDir();
   const bad = [
     "{oops",
     "[]",
+    "",
     JSON.stringify({ ...sampleState, gistId: "" }),
     JSON.stringify({ ...sampleState, revision: 1.5 }),
     JSON.stringify({ ...sampleState, revision: "7" }),
@@ -240,7 +267,8 @@ test("loadState rejects malformed state as undefined", async () => {
   ];
   for (const text of bad) {
     await writeFile(join(dir, STATE_FILE), text);
-    assert.equal(await loadState(dir), undefined, text);
+    await assert.rejects(loadState(dir), (err: unknown) => err instanceof GistSyncError && err.code === "BAD_CONFIG", text);
+    assert.equal(await readFile(join(dir, STATE_FILE), "utf8"), text, "the file is left untouched");
   }
 });
 

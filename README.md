@@ -159,7 +159,7 @@ After a pull that changes extensions, skills, prompts, themes, `settings.json`, 
 
 ## Configuration
 
-Settings live in `gist-sync.json` in the agent dir. It is machine-local and never synced. Missing or invalid fields fall back to the defaults. New configs use the current default `include` and `exclude` lists; an existing config keeps its own lists when defaults change. `init`, `unlink`, `roots add` and `roots remove` write all fields.
+Settings live in `gist-sync.json` in the agent dir. It is machine-local and never synced. A missing file or field falls back to the defaults, and so does an invalid field other than `gistId`. A file that cannot be read, is not valid JSON or not a JSON object, or has an invalid `gistId`, stops the command with `BAD_CONFIG` and is left untouched, because reading it as empty would unlink the gist and the next `init` would create a second one. `gist-sync.state.json` follows the same rule. Fix or delete the file; `unlink` also needs a readable config. New configs use the current default `include` and `exclude` lists; an existing config keeps its own lists when defaults change. `init`, `unlink`, `roots add` and `roots remove` write all fields.
 
 | Field | Default | Meaning |
 |---|---|---|

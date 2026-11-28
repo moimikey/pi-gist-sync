@@ -3,7 +3,7 @@ import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { matchesAny, matchGlob } from "./globs.ts";
-import type { CredentialMode, RootConfig, SyncConfig, SyncState } from "./types.ts";
+import { type CredentialMode, GistSyncError, type RootConfig, type SyncConfig, type SyncState } from "./types.ts";
 
 export const CONFIG_FILE = "gist-sync.json";
 export const STATE_FILE = "gist-sync.state.json";
@@ -167,7 +167,6 @@ function isNotFound(err: unknown): boolean {
   return (err as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
 }
 
-// ENOENT -> undefined; a file that is not valid JSON is treated like a missing one.
 // A malformed entry is dropped; the name is checked later by resolveRoots so `roots` can report it.
 function parseRoots(raw: unknown): Record<string, RootConfig> {
   if (!isRecord(raw)) return {};
@@ -181,27 +180,45 @@ function parseRoots(raw: unknown): Record<string, RootConfig> {
   return Object.fromEntries(out);
 }
 
-async function readJson(path: string): Promise<unknown> {
+// A config or state that cannot be read must stop the run, not read as empty: a missing `gistId` makes the
+// next `init` create a second gist, `roots add` overwrite the file with defaults, and a lost base turn every
+// file into a conflict. The error names the file; nothing is rewritten. ENOENT is a normal first run.
+function badFile(name: string, path: string, why: string, cause?: unknown): GistSyncError {
+  return new GistSyncError("BAD_CONFIG", `${name} ${why}. Fix or delete ${path}; nothing was changed.`, { cause });
+}
+
+async function readJsonObject(agentDir: string, name: string): Promise<Record<string, unknown> | undefined> {
+  const path = join(agentDir, name);
   let text: string;
   try {
     text = await readFile(path, "utf8");
   } catch (err) {
     if (isNotFound(err)) return undefined;
-    throw err;
+    // EACCES, EISDIR and the like: the file exists, so it must not read as a first run either.
+    throw badFile(name, path, `cannot be read (${(err as NodeJS.ErrnoException).code ?? "read error"})`, err);
   }
+  let raw: unknown;
   try {
-    return JSON.parse(text);
-  } catch {
-    return undefined;
+    raw = JSON.parse(text);
+  } catch (err) {
+    throw badFile(name, path, "is not valid JSON", err);
   }
+  if (!isRecord(raw)) throw badFile(name, path, "must hold a JSON object");
+  return raw;
 }
 
 export async function loadConfig(agentDir: string): Promise<SyncConfig> {
   const cfg = defaultConfig();
-  const raw = await readJson(join(agentDir, CONFIG_FILE));
-  if (!isRecord(raw)) return cfg;
+  const raw = await readJsonObject(agentDir, CONFIG_FILE);
+  if (!raw) return cfg;
 
-  if (typeof raw.gistId === "string" && raw.gistId.length > 0) cfg.gistId = raw.gistId;
+  if (raw.gistId !== undefined) {
+    // Dropping a wrong-typed id would unlink the gist, and the next init would create a second one.
+    if (typeof raw.gistId !== "string" || raw.gistId.length === 0) {
+      throw badFile(CONFIG_FILE, join(agentDir, CONFIG_FILE), "has an invalid gistId");
+    }
+    cfg.gistId = raw.gistId;
+  }
   cfg.roots = parseRoots(raw.roots);
   if (isStringArray(raw.include)) cfg.include = raw.include;
   if (isStringArray(raw.exclude)) cfg.exclude = raw.exclude;
@@ -253,17 +270,16 @@ export async function saveConfig(agentDir: string, cfg: SyncConfig): Promise<voi
 }
 
 export async function loadState(agentDir: string): Promise<SyncState | undefined> {
-  const raw = await readJson(join(agentDir, STATE_FILE));
-  if (!isRecord(raw)) return undefined;
+  const raw = await readJsonObject(agentDir, STATE_FILE);
+  if (!raw) return undefined;
   const { gistId, revision, files, syncedAt, signed } = raw;
-  if (typeof gistId !== "string" || gistId.length === 0) return undefined;
-  if (typeof revision !== "number" || !Number.isInteger(revision) || revision < 0) return undefined;
-  if (typeof syncedAt !== "string") return undefined;
-  if (!isRecord(files)) return undefined;
-  const entries = Object.entries(files);
-  if (!entries.every(([, digest]) => typeof digest === "string")) return undefined;
+  const bad = (why: string): GistSyncError => badFile(STATE_FILE, join(agentDir, STATE_FILE), why);
+  if (typeof gistId !== "string" || gistId.length === 0) throw bad("has no gistId");
+  if (typeof revision !== "number" || !Number.isInteger(revision) || revision < 0) throw bad("has an invalid revision");
+  if (typeof syncedAt !== "string") throw bad("has an invalid syncedAt");
+  if (!isRecord(files) || !Object.values(files).every((digest) => typeof digest === "string")) throw bad("has an invalid files map");
   // fromEntries defines own properties, so a `__proto__` key cannot rewrite the prototype
-  const state: SyncState = { gistId, revision, files: Object.fromEntries(entries) as Record<string, string>, syncedAt };
+  const state: SyncState = { gistId, revision, files: Object.fromEntries(Object.entries(files)) as Record<string, string>, syncedAt };
   if (signed === true) state.signed = true;
   return state;
 }

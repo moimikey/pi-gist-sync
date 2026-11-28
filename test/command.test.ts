@@ -4,7 +4,7 @@ import { homedir, hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import type { CommandIO } from "../src/command.ts";
-import { argumentCompletions, describeReview, parseArgs, runCommand, startupCheck, SUBCOMMANDS, wantsRootNames } from "../src/command.ts";
+import { argumentCompletions, configuredRootNames, describeReview, parseArgs, runCommand, startupCheck, SUBCOMMANDS, wantsRootNames } from "../src/command.ts";
 import { loadConfig } from "../src/config.ts";
 import type {
   GistClient,
@@ -1336,5 +1336,41 @@ describe("roots hardening", () => {
     const note = await roots("", ctx);
     assert.equal(note?.message.split("\n").length, 2, note?.message);
     assert.match(note?.message ?? "", /x\?  evil/);
+  });
+});
+
+// ---- corrupt gist-sync.json ----------------------------------------------------------
+
+describe("a corrupt gist-sync.json", () => {
+  const corrupt = '{"gistId":"abc123", oops';
+
+  async function corruptDir() {
+    const agentDir = await tmpAgentDir();
+    await writeFile(join(agentDir, "gist-sync.json"), corrupt);
+    return agentDir;
+  }
+
+  it("stops roots add, status and push with BAD_CONFIG and leaves the file byte-identical", async () => {
+    const agentDir = await corruptDir();
+    const home = await tmpAgentDir();
+    for (const args of [`roots add x ${home} "*.sh"`, "roots remove x", "roots", "status", "push", "pull --yes"]) {
+      const io = fakeIO();
+      const api = fakeApi();
+      await run(args, io, api, { agentDir, home });
+      assert.equal(lastNote(io)?.level, "error", args);
+      assert.match(lastNote(io)?.message ?? "", /gist-sync\.json is not valid JSON/, args);
+      assert.deepEqual(api.calls, [], args);
+      assert.equal(await readFile(join(agentDir, "gist-sync.json"), "utf8"), corrupt, args);
+    }
+  });
+
+  it("is swallowed by the startup check and by root-name completion", async () => {
+    const agentDir = await corruptDir();
+    const io = fakeIO();
+    const api = fakeApi();
+    await startupCheck(io, { api, env: { GH_TOKEN }, agentDir });
+    assert.deepEqual(io.notes, []);
+    assert.deepEqual(api.calls, []);
+    assert.deepEqual(await configuredRootNames({ agentDir }), []);
   });
 });
