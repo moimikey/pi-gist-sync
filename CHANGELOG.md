@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
 ### Fixed
 
 - A `gist-sync.json` that is not valid JSON, is not a JSON object, or has an invalid `gistId`, and a `gist-sync.state.json` that is unreadable or has an invalid shape, now stop the command with `BAD_CONFIG` and are left untouched. They used to read as empty, which dropped the linked `gistId` (so `init` would create a second gist), let `roots add` overwrite the file with defaults, and turned every file into a conflict when the state was lost. `init` reads the state before it creates a gist. Other config fields still fall back to their defaults one by one. The `checkOnStart` probe swallows the error like any other, so a corrupt config turns it off silently until the next command reports it.
@@ -56,5 +58,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Token lookup from `PI_GIST_SYNC_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth token`.
 - Zero runtime dependencies.
 
-[Unreleased]: https://github.com/moimikey/pi-gist-sync/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/moimikey/pi-gist-sync/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/moimikey/pi-gist-sync/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/moimikey/pi-gist-sync/releases/tag/v0.1.0
