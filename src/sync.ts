@@ -20,6 +20,7 @@ import {
 import { decryptBytes, deriveKey, digestsEqual, encryptBytes, hmacDigest, manifestMac, newCryptoParams } from "./crypto.ts";
 import type { CryptoParams } from "./crypto.ts";
 import { matchesAny } from "./globs.ts";
+import { abstractHome, concreteHome, hasForeignHome, hasHomeToken, HOME_TOKEN, usableHome } from "./home.ts";
 import { manifestSigningText, parseManifest, serializeManifest } from "./manifest.ts";
 import { planSync } from "./plan.ts";
 import { isRootCredential, ROOT_NAME, ROOT_PREFIX, resolveRoots, splitRootPath } from "./roots.ts";
@@ -177,6 +178,8 @@ interface LocalFile {
   bytes: Uint8Array;
   /** Must be encrypted before upload (only set in encrypt mode). */
   sensitive: boolean;
+  /** The bytes before the home rewrite, set only when it changed them; the digest an older version saved. */
+  legacy?: Uint8Array;
 }
 
 function canonicalBytes(path: string, bytes: Uint8Array): Uint8Array {
@@ -226,12 +229,26 @@ function rootLines(problems: readonly RootProblem[]): string[] {
   return problems.map((p) => `Root "${oneLine(p.name)}" ignored: ${oneLine(p.message)}`);
 }
 
+/** What the home-path rewrite did to the files about to be uploaded. */
+interface Portable {
+  /** Files whose home path is stored as the placeholder. */
+  rewritten: string[];
+  /** Files that still name a home dir the placeholder could not cover. */
+  foreign: string[];
+}
+
 interface LocalScan {
   files: Map<string, LocalFile>;
   /** Everything the scan withheld, for the report. */
   skipped: SkippedFile[];
   /** Withheld local paths whose remote copies must be left alone. */
   guards: SkippedFile[];
+  portable: Portable;
+}
+
+/** The home dir to put behind the placeholder for this path, or undefined when the path keeps it as written. */
+function homeFor(env: SyncEnv, config: SyncConfig, path: string): string | undefined {
+  return isExcludedBy(config.homeExclude, path) ? undefined : (env.home ?? homedir());
 }
 
 async function scanLocal(
@@ -269,6 +286,7 @@ async function scanLocal(
   }
   const where: Where = { agentDir: env.agentDir, roots };
   const files = new Map<string, LocalFile>();
+  const portable: Portable = { rewritten: [], foreign: [] };
   for (const f of found) {
     if (f.path === SETTINGS_FILE && !isValidSettings(f.bytes)) {
       // Unparseable settings would upload machine-local keys unstripped, so they stay local.
@@ -279,12 +297,64 @@ async function scanLocal(
       skipped.push({ path: f.path, reason: isCredential(where, f.path) ? "credential" : "secret-detected" });
       continue;
     }
-    files.set(f.path, { path: f.path, mode: f.mode & 0o777, bytes: canonicalBytes(f.path, f.bytes), sensitive: f.sensitive });
+    let bytes = canonicalBytes(f.path, f.bytes);
+    let legacy: Uint8Array | undefined;
+    const home = homeFor(env, config, f.path);
+    if (home !== undefined && usableHome(home)) {
+      // A literal token would be expanded on pull, so the file could not round-trip.
+      if (hasHomeToken(bytes)) {
+        skipped.push({
+          path: f.path,
+          reason: "unreadable",
+          detail: `contains the home placeholder ${HOME_TOKEN}; list it in homeExclude to sync it as written`,
+        });
+        continue;
+      }
+      const abstracted = abstractHome(bytes, home);
+      if (abstracted !== bytes) {
+        portable.rewritten.push(f.path);
+        legacy = bytes;
+      }
+      bytes = abstracted;
+    }
+    // A path kept as written is deliberate, so it is not reported as unportable.
+    if (home !== undefined && hasForeignHome(bytes)) portable.foreign.push(f.path);
+    files.set(f.path, { path: f.path, mode: f.mode & 0o777, bytes, sensitive: f.sensitive, legacy });
   }
   const guards = [...skipped];
   skipped.push(...reserved);
   skipped.sort((a, b) => byText(a.path, b.path));
-  return { files, skipped, guards };
+  return { files, skipped, guards, portable };
+}
+
+/** The gist's digest for a path as `rebaseLegacy` wants it: undefined when it cannot be compared, null when gone. */
+function legacyRemote(view: View, remote: Remote): (path: string) => string | null | undefined {
+  return (p) => own(view.source, p)?.digest ?? (own(remote.entries, p) ? undefined : null);
+}
+
+/**
+ * Before the home rewrite a file's saved digest covered its raw bytes. When such a file is unchanged locally
+ * but the gist moved on, the new local digest would read as a second change and plan a conflict, so the base
+ * is taken to be the local file as it stands; a gist copy deleted since then counts as moved on too. A gist
+ * still at the saved digest is left alone: the push then re-uploads the file in its new form.
+ */
+function rebaseLegacy(
+  base: Record<string, string>,
+  files: Iterable<LocalFile>,
+  remoteDigest: (path: string) => string | null | undefined,
+  key: Uint8Array | undefined,
+): Record<string, string> {
+  let out = base;
+  for (const f of files) {
+    const saved = own(base, f.path);
+    const remote = remoteDigest(f.path);
+    // undefined: the gist's copy cannot be compared (undecryptable, out of scope); null: it was deleted.
+    if (f.legacy === undefined || saved === undefined || remote === undefined || remote === saved) continue;
+    if (localDigest({ ...f, bytes: f.legacy }, [saved], key) !== saved) continue;
+    if (out === base) out = { ...base };
+    out[f.path] = f.sensitive && key ? hmacDigest(key, f.path, f.bytes) : sha256Hex(f.bytes);
+  }
+  return out;
 }
 
 function isValidSettings(bytes: Uint8Array): boolean {
@@ -476,6 +546,17 @@ function pathLine(label: string, paths: readonly string[]): string {
   return `${label} ${shown}${paths.length > MAX_LISTED ? `, ...and ${paths.length - MAX_LISTED} more` : ""}`;
 }
 
+/** Only files this push uploads: an unchanged or conflicting file is not stored by it. */
+function portableInfo(p: Portable, uploaded: readonly string[], dryRun: boolean): string[] {
+  const files = p.rewritten.filter((f) => uploaded.includes(f));
+  if (files.length === 0) return [];
+  return [pathLine(`Home path ${dryRun ? "would be stored" : "stored"} as ${HOME_TOKEN} in ${files.length} file(s):`, files)];
+}
+
+function portableWarning(p: Portable): string[] {
+  return p.foreign.length > 0 ? [pathLine("Warning: a hardcoded home path stays in (wrong on a machine with another home):", p.foreign)] : [];
+}
+
 function skippedLines(skipped: readonly SkippedFile[]): string[] {
   const lines = skipped.slice(0, MAX_LISTED / 2).map((s) => `Skipped ${s.path}: ${s.reason}${s.detail ? ` (${s.detail})` : ""}`);
   if (skipped.length > MAX_LISTED / 2) lines.push(`Skipped ${skipped.length - MAX_LISTED / 2} more files.`);
@@ -516,7 +597,7 @@ async function push(env: SyncEnv, opts: { force?: boolean; dryRun?: boolean }): 
   const { roots, problems } = await loadRoots(env, config);
   const scan = await scanLocal(env, config, roots);
   const scope: Scope = { config, agentDir: env.agentDir, roots, agentIds: await agentIdsOf(env.agentDir), skipped: scan.guards, refused: new Set() };
-  const notes = [...rootLines(problems), ...skippedLines(scan.skipped)];
+  const notes = [...rootLines(problems), ...skippedLines(scan.skipped), ...portableWarning(scan.portable)];
 
   const locals = [...scan.files.values()].filter((f) => !outOfScope(scope, f.path));
   const auth = await authenticate(env, gistId, state, remote);
@@ -542,7 +623,7 @@ async function push(env: SyncEnv, opts: { force?: boolean; dryRun?: boolean }): 
       .map(([path, e]) => [path, { digest: e.digest, size: e.size, mode: e.mode }]),
   );
 
-  const base = state?.files ?? {};
+  const base = rebaseLegacy(state?.files ?? {}, scan.files.values(), (p) => own(remote.entries, p)?.digest ?? null, key);
   const plan = planSync(base, source, target);
   const conflicts = pathsOf(plan.items, "conflict");
   const force = opts.force === true;
@@ -555,6 +636,7 @@ async function push(env: SyncEnv, opts: { force?: boolean; dryRun?: boolean }): 
   const updated = pathsOf(items, "update");
   const deleted = pathsOf(items, "delete");
   const changed = added.length + updated.length + deleted.length > 0;
+  const stored = portableInfo(scan.portable, [...added, ...updated], opts.dryRun === true);
   const gistUrl = remote.snapshot.htmlUrl;
   // Out-of-scope remote entries stay in the gist, so they count too; past the cap every machine's manifest fails to parse.
   const gone = new Set(deleted);
@@ -571,7 +653,7 @@ async function push(env: SyncEnv, opts: { force?: boolean; dryRun?: boolean }): 
     if (conflicts.length > 0) lines.push(pathLine(force ? "Would overwrite conflicting:" : "Conflicts (use --force):", conflicts));
     lines.push(changed ? "Would push:" : "Nothing to push.", ...listLines(items));
     return {
-      lines: [...lines, ...notes],
+      lines: [...lines, ...stored, ...notes],
       skipped: scan.skipped,
       gistUrl,
       revision: remote.revision,
@@ -639,6 +721,7 @@ async function push(env: SyncEnv, opts: { force?: boolean; dryRun?: boolean }): 
     lines: [
       `Pushed ${added.length + updated.length + deleted.length} file(s) to ${result.htmlUrl} (revision ${revision}).`,
       ...listLines(items),
+      ...stored,
       ...notes,
     ],
     skipped: scan.skipped,
@@ -997,7 +1080,7 @@ async function pull(
   const scan = await scanLocal(env, config, roots);
   const view = await buildView(env, config, gistId, state, remote, scan, roots);
   const where = view.scope;
-  const base = state?.files ?? {};
+  const base = rebaseLegacy(state?.files ?? {}, scan.files.values(), legacyRemote(view, remote), view.key);
   const prune = opts.prune === true;
 
   const plan = planSync(base, view.source, view.target);
@@ -1027,6 +1110,22 @@ async function pull(
       view.scope.refused.add(path);
       view.skipped.push({ path, reason: "native-binary" });
       continue;
+    }
+    // The digest was checked on the stored form; what lands on disk names this machine's home.
+    const home = homeFor(env, config, path);
+    if (home !== undefined) {
+      const expanded = concreteHome(bytes, home);
+      if (expanded === undefined) {
+        // Left unchanged with its old base, so it is reported again until the pushing machine or homeExclude fixes it.
+        view.scope.refused.add(path);
+        view.skipped.push({
+          path,
+          reason: "unreadable",
+          detail: `would not push back unchanged from this home (${HOME_TOKEN} in a longer name, this home already written out, or an unusable home); list it in homeExclude to pull it as written`,
+        });
+        continue;
+      }
+      bytes = expanded;
     }
     if (path === SETTINGS_FILE) {
       let remoteText: string;
@@ -1158,7 +1257,7 @@ async function status(env: SyncEnv): Promise<StatusResult> {
   const { roots, problems } = await loadRoots(env, config);
   const scan = await scanLocal(env, config, roots);
   const view = await buildView(env, config, gistId, state, remote, scan, roots);
-  const base = state?.files ?? {};
+  const base = rebaseLegacy(state?.files ?? {}, scan.files.values(), legacyRemote(view, remote), view.key);
 
   const out = planSync(base, view.target, view.source);
   const inn = planSync(base, view.source, view.target);
@@ -1199,6 +1298,9 @@ async function init(
   opts: { gistId?: string; confirmForeign?: (owner: string | undefined) => Promise<boolean> },
 ): Promise<InitResult> {
   const config = await loadConfig(env.agentDir);
+  // Read before any remote call: a corrupt state file must fail here, not after `create` has made a gist
+  // whose id would never be saved.
+  const previous = await loadState(env.agentDir);
   const wanted = opts.gistId?.trim();
   let snapshot: GistSnapshot;
   let created = false;
@@ -1224,7 +1326,6 @@ async function init(
     snapshot = await env.client.create(DESCRIPTION, { [MANIFEST_FILE]: serializeManifest(placeholder) });
     created = true;
   }
-  const previous = await loadState(env.agentDir);
   if (previous && previous.gistId !== snapshot.id) await clearState(env.agentDir);
   await saveConfig(env.agentDir, { ...config, gistId: snapshot.id });
   return { gistId: snapshot.id, gistUrl: snapshot.htmlUrl, created };
@@ -1260,6 +1361,7 @@ async function unlink(env: SyncEnv): Promise<void> {
     roots: config.roots,
     include: config.include,
     exclude: config.exclude,
+    homeExclude: config.homeExclude,
     credentials: config.credentials,
     maxFileBytes: config.maxFileBytes,
     checkOnStart: config.checkOnStart,

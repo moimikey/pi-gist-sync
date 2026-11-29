@@ -15,6 +15,7 @@ export type ErrorCode =
   | "BAD_PASSPHRASE"
   | "CONFLICT"
   | "ABORTED"
+  | "BAD_CONFIG"
   | "SECRET_BLOCKED";
 
 export class GistSyncError extends Error {
@@ -48,6 +49,8 @@ export interface SyncConfig {
   include: string[];
   /** Globs relative to the agent dir. Applied after include. */
   exclude: string[];
+  /** Gist paths (agent dir or `@root/...`) whose text keeps its home path as written instead of using the placeholder. */
+  homeExclude: string[];
   /** What to do with credential files and files flagged by the secret scanner. */
   credentials: CredentialMode;
   /** Files larger than this are skipped with a warning. Default 1 MiB. */

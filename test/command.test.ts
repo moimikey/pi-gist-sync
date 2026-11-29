@@ -4,7 +4,7 @@ import { homedir, hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import type { CommandIO } from "../src/command.ts";
-import { argumentCompletions, describeReview, parseArgs, runCommand, startupCheck, SUBCOMMANDS, wantsRootNames } from "../src/command.ts";
+import { argumentCompletions, configuredRootNames, describeReview, parseArgs, runCommand, startupCheck, SUBCOMMANDS, wantsRootNames } from "../src/command.ts";
 import { loadConfig } from "../src/config.ts";
 import type {
   GistClient,
@@ -1206,7 +1206,7 @@ describe("roots", () => {
 describe("roots completions", () => {
   it("completes roots and its actions with the full argument text as value", () => {
     assert.deepEqual(argumentCompletions("ro")?.map((i) => i.value), ["roots"]);
-    assert.deepEqual(argumentCompletions("roots ")?.map((i) => i.value), ["roots add", "roots remove"]);
+    assert.deepEqual(argumentCompletions("roots ")?.map((i) => i.value), ["roots add", "roots remove", "roots export"]);
     assert.deepEqual(argumentCompletions("roots a")?.map((i) => i.label), ["add"]);
     assert.deepEqual(argumentCompletions("roots r")?.map((i) => i.value), ["roots remove"]);
     assert.equal(argumentCompletions("roots x"), null);
@@ -1233,7 +1233,7 @@ describe("roots completions", () => {
       registerExtension({ registerCommand: (_n: string, o: typeof registered) => (registered = o), on: () => {}, exec: async () => ({}) } as never);
       const items = (await registered!.getArgumentCompletions("roots remove ")) as { value: string }[];
       assert.deepEqual(items.map((i) => i.value), ["roots remove local-bin"]);
-      assert.deepEqual((registered!.getArgumentCompletions("roots ") as { label: string }[]).map((i) => i.label), ["add", "remove"]);
+      assert.deepEqual((registered!.getArgumentCompletions("roots ") as { label: string }[]).map((i) => i.label), ["add", "remove", "export"]);
     } finally {
       if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = saved;
@@ -1336,5 +1336,110 @@ describe("roots hardening", () => {
     const note = await roots("", ctx);
     assert.equal(note?.message.split("\n").length, 2, note?.message);
     assert.match(note?.message ?? "", /x\?  evil/);
+  });
+});
+
+// ---- corrupt gist-sync.json ----------------------------------------------------------
+
+describe("a corrupt gist-sync.json", () => {
+  const corrupt = '{"gistId":"abc123", oops';
+
+  async function corruptDir() {
+    const agentDir = await tmpAgentDir();
+    await writeFile(join(agentDir, "gist-sync.json"), corrupt);
+    return agentDir;
+  }
+
+  it("stops roots add, status and push with BAD_CONFIG and leaves the file byte-identical", async () => {
+    const agentDir = await corruptDir();
+    const home = await tmpAgentDir();
+    for (const args of [`roots add x ${home} "*.sh"`, "roots remove x", "roots", "status", "push", "pull --yes"]) {
+      const io = fakeIO();
+      const api = fakeApi();
+      await run(args, io, api, { agentDir, home });
+      assert.equal(lastNote(io)?.level, "error", args);
+      assert.match(lastNote(io)?.message ?? "", /gist-sync\.json is not valid JSON/, args);
+      assert.deepEqual(api.calls, [], args);
+      assert.equal(await readFile(join(agentDir, "gist-sync.json"), "utf8"), corrupt, args);
+    }
+  });
+
+  it("is swallowed by the startup check and by root-name completion", async () => {
+    const agentDir = await corruptDir();
+    const io = fakeIO();
+    const api = fakeApi();
+    await startupCheck(io, { api, env: { GH_TOKEN }, agentDir });
+    assert.deepEqual(io.notes, []);
+    assert.deepEqual(api.calls, []);
+    assert.deepEqual(await configuredRootNames({ agentDir }), []);
+  });
+});
+
+// ---- roots export --------------------------------------------------------------------
+
+describe("roots export", () => {
+  async function exportFrom(config: Record<string, unknown> | undefined, args = "roots export") {
+    const agentDir = await tmpAgentDir(config);
+    const home = await tmpAgentDir();
+    const io = fakeIO();
+    const api = fakeApi();
+    await run(args, io, api, { agentDir, home, env: {} });
+    return { io, api, home, note: lastNote(io) };
+  }
+
+  it("prints roots add commands, with a dir under this home written as ~", async () => {
+    const agentDir = await tmpAgentDir();
+    const home = await tmpAgentDir();
+    await writeFile(
+      join(agentDir, "gist-sync.json"),
+      JSON.stringify({
+        roots: {
+          "local-bin": { dir: join(home, ".local/bin"), include: ["piwt", "wtw"], exclude: [] },
+          other: { dir: "/opt/tools", include: ["x/**"], exclude: ["x/tmp/**"] },
+        },
+      }),
+    );
+    const io = fakeIO();
+    await run("roots export", io, fakeApi(), { agentDir, home, env: {} });
+    const lines = lastNote(io)!.message.split("\n");
+    assert.equal(lastNote(io)!.level, "info");
+    assert.match(lines[0]!, /init <gist-id>.*then \/gist-sync pull/);
+    assert.ok(lines.includes("/gist-sync roots add local-bin ~/.local/bin piwt wtw"), lines.join("\n"));
+    assert.ok(lines.includes("/gist-sync roots add other /opt/tools x/**"));
+    assert.ok(lines.some((l) => l.startsWith('# root "other" also excludes x/tmp/**')));
+    assert.ok(!lines.join("\n").includes(home), "this machine's home never appears");
+  });
+
+  it("lists include and exclude entries that differ from the defaults", async () => {
+    const { note } = await exportFrom({ include: ["settings.json", "memory/notes/**"], exclude: ["junk/**"], homeExclude: ["bin/x.sh"] });
+    const text = note!.message;
+    assert.match(text, /# also add to "include" in gist-sync\.json \(not in the defaults\): memory\/notes\/\*\*/);
+    assert.match(text, /# also add to "exclude" .*: junk\/\*\*/);
+    assert.match(text, /# also add to "homeExclude" .*: bin\/x\.sh/);
+    assert.ok(!text.includes("settings.json,"), "a default entry is not repeated");
+  });
+
+  it("says why a root with a space or a leading dash cannot be printed as a command", async () => {
+    const { note } = await exportFrom({ roots: { odd: { dir: "/opt/my tools", include: ["a"], exclude: [] }, dash: { dir: "/opt/d", include: ["-x"], exclude: [] } } });
+    const lines = note!.message.split("\n");
+    assert.ok(lines.some((l) => l.startsWith('# root "dash":') && l.includes("copy its entry from gist-sync.json")));
+    assert.ok(lines.some((l) => l.startsWith('# root "odd":')));
+    assert.ok(!lines.some((l) => l.startsWith("/gist-sync roots add odd")));
+  });
+
+  it("has nothing to say for the default config, and takes no arguments", async () => {
+    const empty = await exportFrom(undefined);
+    assert.match(empty.note!.message, /Nothing to export/);
+    const extra = await exportFrom(undefined, "roots export now");
+    assert.equal(extra.note!.level, "warning");
+    assert.match(extra.note!.message, /takes no arguments/);
+  });
+
+  it("is refused with BAD_CONFIG on a corrupt config like the other roots actions", async () => {
+    const agentDir = await tmpAgentDir();
+    await writeFile(join(agentDir, "gist-sync.json"), "{oops");
+    const io = fakeIO();
+    await run("roots export", io, fakeApi(), { agentDir, env: {} });
+    assert.equal(lastNote(io)?.level, "error");
   });
 });

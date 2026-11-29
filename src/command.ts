@@ -3,7 +3,7 @@ import { readFile, realpath } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfig, resolveAgentDir, saveConfig } from "./config.ts";
+import { DEFAULT_EXCLUDE, DEFAULT_INCLUDE, loadConfig, resolveAgentDir, saveConfig } from "./config.ts";
 import { createGistClient, resolveToken } from "./gist-client.ts";
 import { expandHome, ROOT_NAME, resolveRoots } from "./roots.ts";
 import { sync } from "./sync.ts";
@@ -36,7 +36,7 @@ export const SUBCOMMAND_SUMMARY: Readonly<Record<string, string>> = {
   push: "Upload local changes: push [--force] [--dry-run]",
   pull: "Apply gist changes locally: pull [--force] [--dry-run] [--prune] [--yes]",
   scan: "List files under the agent dir and roots that are not synced",
-  roots: "List, add or remove extra synced dirs: roots [add <name> <dir> <glob>... | remove <name>]",
+  roots: "List, add, remove or export extra synced dirs: roots [add <name> <dir> <glob>... | remove <name> | export]",
   unlink: "Forget the linked gist (the gist and local files stay untouched)",
   help: "Show this help",
 };
@@ -50,6 +50,7 @@ export interface Completion {
 const ROOTS_ACTIONS: Readonly<Record<string, string>> = {
   add: "Add a root: roots add <name> <dir> <glob>...",
   remove: "Remove a root from local config: roots remove <name>",
+  export: "Print the roots add commands that recreate these roots on another machine",
 };
 
 /** True when completing the name after `roots remove`, which needs the configured names. */
@@ -105,6 +106,7 @@ const ROOTS_USAGE = [
   "  /gist-sync roots                             list roots",
   "  /gist-sync roots add <name> <dir> <glob>...  sync files under <dir> matching a glob as @<name>/...",
   "  /gist-sync roots remove <name>               forget a root (the gist and local files stay untouched)",
+  "  /gist-sync roots export                      print the commands that recreate the roots on another machine",
   "A name is lowercase letters, digits and dashes (up to 32). At least one include glob is required.",
 ].join("\n");
 
@@ -374,6 +376,7 @@ async function runRoots(rest: readonly string[], flags: ReadonlySet<string>, dep
   const verb = action.toLowerCase();
   if (verb === "add") return addRoot(args, ctx, say);
   if (verb === "remove") return removeRoot(args, ctx, say);
+  if (verb === "export") return exportRoots(args, ctx, say);
   say(`Unknown roots action "${action}".\n${ROOTS_USAGE}`, "warning");
 }
 
@@ -396,6 +399,52 @@ async function listRoots(ctx: { agentDir: string; home: string }, say: Say): Pro
     lines.push(parts.join("  "));
   }
   say(lines.join("\n"), "info");
+}
+
+// The command line has no quoting, so a value with whitespace or a leading dash cannot be passed to `roots add`.
+const PLAIN_ARG = /^[^\s-]\S*$/;
+
+function extras(list: readonly string[], defaults: readonly string[]): string[] {
+  return list.filter((g) => !defaults.includes(g));
+}
+
+/** What a new machine needs: roots and any include/exclude changes live only in the local config, so none of it travels in the gist. */
+async function exportRoots(args: readonly string[], ctx: { agentDir: string; home: string }, say: Say): Promise<void> {
+  if (args.length > 0) {
+    say(`roots export takes no arguments.\n${ROOTS_USAGE}`, "warning");
+    return;
+  }
+  const config = await loadConfig(ctx.agentDir);
+  const lines: string[] = [];
+  for (const name of Object.keys(config.roots).sort()) {
+    const root = config.roots[name]!;
+    // The other machine has another home, so a dir under this one is written with `~`.
+    const dir = root.dir.startsWith(`${ctx.home}/`) ? `~/${root.dir.slice(ctx.home.length + 1)}` : root.dir;
+    const words = [name, dir, ...root.include];
+    lines.push(
+      words.every((w) => PLAIN_ARG.test(w))
+        ? `/gist-sync roots add ${words.join(" ")}`
+        : `# root "${oneLine(name)}": a dir or glob holds a space or starts with "-", which roots add cannot take; copy its entry from gist-sync.json`,
+    );
+    if (root.exclude.length > 0) {
+      lines.push(`# root "${oneLine(name)}" also excludes ${oneLine(root.exclude.join(", "))}; roots add cannot set that, so add it to gist-sync.json`);
+    }
+  }
+  for (const [field, list] of [
+    ["include", extras(config.include, DEFAULT_INCLUDE)],
+    ["exclude", extras(config.exclude, DEFAULT_EXCLUDE)],
+    ["homeExclude", config.homeExclude],
+  ] as const) {
+    if (list.length > 0) lines.push(`# also add to "${field}" in gist-sync.json (not in the defaults): ${oneLine(list.join(", "))}`);
+  }
+  if (lines.length === 0) {
+    say("Nothing to export: no roots, and include/exclude match the defaults.", "info");
+    return;
+  }
+  say(
+    ["On the new machine run /gist-sync init <gist-id>, then these, then /gist-sync pull:", ...lines].join("\n"),
+    "info",
+  );
 }
 
 async function addRoot(args: readonly string[], ctx: { agentDir: string; home: string }, say: Say): Promise<void> {

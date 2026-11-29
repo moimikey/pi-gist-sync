@@ -53,6 +53,7 @@ If the second machine already has its own `settings.json`, the first pull report
 | `/gist-sync scan` | Lists files in the agent dir and configured roots that your `include` and `exclude` globs do not match. Root paths use the `@name/rel` form. |
 | `/gist-sync roots` | Lists configured roots and whether each one resolves. |
 | `/gist-sync roots add <name> <dir> <glob...>` | Adds a root. `<name>` is 1 to 32 of `a-z`, `0-9` and `-`, starting with a letter or digit. `<dir>` must be absolute or start with `~/`. Refused if the name exists, if the dir fails a boundary check, if it would break another root, or if a catch-all glob (first segment `*` or `**`) targets `~/.config`, `~/.ssh`, `~/.aws`, `~/.kube`, `~/.docker` or `~/.gnupg`. Its exclude list starts empty; edit `gist-sync.json` to add excludes. |
+| `/gist-sync roots export` | Prints the `roots add` commands that recreate your roots on another machine (a dir under this home is written with `~`), plus the `include`, `exclude` and `homeExclude` entries that differ from the defaults. Changes nothing. |
 | `/gist-sync roots remove <name>` | Removes a root from local config only. It does not change gist contents or local files. |
 | `/gist-sync unlink` | Clears the linked gist ID and the sync state. Never touches the gist or your local files. |
 | `/gist-sync help` | Shows usage. This is the default; an unknown subcommand shows it too. |
@@ -138,6 +139,47 @@ If that machine has not configured a root, `status` and `pull` report that its r
 
 Root directories must already exist. `/`, your home directory, an ancestor of your home, directories overlapping the agent dir, and overlapping roots are refused. These checks compare device and inode numbers as well as paths, so an alias such as a macOS `/System/Volumes/Data/...` firmlink or a bind mount is caught too, and a write is refused if the root dir is no longer the directory that was resolved. Root files are always code tier and always need pull approval; the full list is shown with each absolute destination. If a root is on `PATH`, a pulled script can shadow other commands in every shell, so review the list and destinations before approving. With no passphrase, that prompt is the only authentication for root contents. Native binaries and symlinks inside a root are skipped; the configured root directory itself is resolved to its real path. Each file is subject to the configured size limit. Pointing an existing root name at a different directory makes the next push delete the old `@name/` files from the gist (its revision history keeps them), and `pull --prune` on other machines then offers to delete the matching local files, with approval and backups; use a new root name for a new directory.
 
+## Moving to another machine
+
+The gist holds file contents and relative paths. It does not hold where those files live, because the gist must never choose a directory to write into. Everything about location stays in each machine's own `gist-sync.json`, which is never synced.
+
+| What | Where it comes from on the new machine |
+|---|---|
+| Agent-dir files (`settings.json`, `agents/`, `extensions/` ...) | `PI_CODING_AGENT_DIR`, else `~/.pi/agent`. Nothing to set up. |
+| Root files (`@local-bin/piwt` ...) | A root with the same name in the new machine's `gist-sync.json`. Without it, those files are skipped and `pull` prints the `roots add` hint. |
+| `include` and `exclude` lists you changed | The new machine's own `gist-sync.json`. A remote file the local `include` does not match is skipped. |
+| Your home dir inside file text | A placeholder, expanded to the new machine's home on pull. See below. |
+
+Run `/gist-sync roots export` on the machine that works and paste what it prints on the new one:
+
+```text
+/gist-sync init <gist-id>
+/gist-sync roots add local-bin ~/.local/bin piwt wtw wtv
+/gist-sync roots add config ~/.config worktrunk/config.toml
+/gist-sync pull --dry-run
+/gist-sync pull
+```
+
+`roots add` cannot set `exclude`, so `roots export` prints the excludes and any `include` entries beyond the defaults as `#` comments: copy those into `gist-sync.json` by hand.
+
+### Home paths
+
+When a text file names this machine's home dir (`/Users/mikey/.pi/agent/x`), push stores the placeholder `{{pi-gist-sync:home}}` in its place and pull writes the receiving machine's home back (`/home/alice/.pi/agent/x`). Your local file never changes. Before writing, pull checks that the file would push back to exactly what the gist holds; a file that would not is skipped and reported instead of written (see the table). It never changes your local file or the gist, but `status` keeps listing it as Behind, and `checkOnStart` keeps notifying, until you add it to `homeExclude` or fix the text on the machine that pushed it.
+
+| Case | Behavior |
+|---|---|
+| Home followed by `/`, whitespace, quotes or a sentence-ending dot | Replaced. |
+| `/Users/mikey2`, `/Users/mikeyé` (a longer name in any script), `/Users/mikey.old`, `/mnt/Users/mikey`, `~/Users/mikey`, `C:/Users/mikey`, `//Users/mikey` | Left alone: not the home dir. `file:///Users/mikey` is rewritten. |
+| Files that are not valid UTF-8, binary files | Never rewritten. |
+| A file that already contains the token text | Withheld on push (reported as unreadable), because pull would expand it. List it in `homeExclude` to sync it as written. A machine whose home cannot hold the token (not a POSIX path) rewrites nothing, so it does not withhold such a file; it pushes the text as written, and other machines expand it. |
+| A path in `homeExclude` | Pushed and pulled byte for byte, in both directions. |
+| `/Users/someone-else/...` or `/home/other/...` left in a file | Not this machine's home, so it cannot be abstracted. `push` and `push --dry-run` warn and list the file. |
+| This machine's home already written out in the gist's text (for example `/home/mikey` on both machines, left in the file by a push from another home) | Skipped on pull and reported: writing it would make your next push change the file for everyone. List it in `homeExclude` to pull it as written, or fix it on the machine that pushed it. |
+| The token inside a longer name (`A{{pi-gist-sync:home}}`, `{{pi-gist-sync:home}}.old`) | Skipped on pull and reported, for the same reason. |
+| Windows homes (`C:\Users\...`) | Never rewritten, and a file that holds the token is skipped on pull and reported there. |
+
+**Upgrading.** The first push after upgrading re-uploads every file that names your home, because the stored form changed. Upgrade every machine that syncs this gist before the first push: a version without this feature pulls the token and writes it into the file literally, and the upgraded version then withholds that file on push until you list it in `homeExclude` or fix the text. A file that is unchanged on a machine but changed in the gist pulls normally after the upgrade, not as a conflict.
+
 ## How extensions are synced
 
 | Kind | How it travels |
@@ -159,13 +201,14 @@ After a pull that changes extensions, skills, prompts, themes, `settings.json`, 
 
 ## Configuration
 
-Settings live in `gist-sync.json` in the agent dir. It is machine-local and never synced. Missing or invalid fields fall back to the defaults. New configs use the current default `include` and `exclude` lists; an existing config keeps its own lists when defaults change. `init`, `unlink`, `roots add` and `roots remove` write all fields.
+Settings live in `gist-sync.json` in the agent dir. It is machine-local and never synced. A missing file or field falls back to the defaults, and so does an invalid field other than `gistId`. A file that cannot be read, is not valid JSON or not a JSON object, or has an invalid `gistId`, stops the command with `BAD_CONFIG` and is left untouched, because reading it as empty would unlink the gist and the next `init` would create a second one. `gist-sync.state.json` follows the same rule. Fix or delete the file; `unlink` also needs a readable config. New configs use the current default `include` and `exclude` lists; an existing config keeps its own lists when defaults change. `init`, `unlink`, `roots add` and `roots remove` write all fields.
 
 | Field | Default | Meaning |
 |---|---|---|
 | `gistId` | none | The linked gist. Set by `init`, cleared by `unlink`. |
 | `roots` | `{}` | Local-only map of root names to `{ dir, include, exclude }`; each `include` must contain at least one glob. See "Roots". |
 | `include` | the globs in "What syncs" | Paths to sync. |
+| `homeExclude` | `[]` | Gist paths (agent dir, or `@root/rel`) whose text keeps its home path exactly as written. See "Home paths". |
 | `exclude` | the default exclusions | Paths to leave out, applied after `include`. |
 | `credentials` | `"skip"` | `"skip"` or `"encrypt"`. See the security model. |
 | `maxFileBytes` | `1048576` | Files larger than this are skipped with a warning, in both directions. |
@@ -231,6 +274,7 @@ The full threat model and how to report a vulnerability are in [SECURITY.md](SEC
 | Two machines pushing at once | A gist has no conditional write. A push re-reads the gist right before writing and aborts with a conflict error if another push landed in the meantime, which narrows the race to a single round trip but cannot close it. Do not push from two machines at the same moment. |
 | 1 MiB per file (default) | Larger files are skipped with a warning. Raise `maxFileBytes` to change it for agent-dir files and roots. |
 | Configured roots | Only files matching a root's include and not its excludes are considered, and directories no include glob can reach are not walked. Native binaries and symlinks inside a root are skipped; the configured root directory itself is resolved to its real path. For `~/.local/bin`, use roots for scripts, not native executables. |
+| Home paths | Only POSIX home dirs in UTF-8 text are swapped for the placeholder. Other absolute paths, other users' homes and Windows paths stay as written and are reported by a push warning. |
 | Text only | A file that is not valid UTF-8, or contains a NUL byte, is stored as base64. |
 | No empty files in gists | Empty files are recorded in the manifest only. |
 | No whitespace-only files in gists | Stored as base64. |
@@ -249,6 +293,8 @@ The full threat model and how to report a vulnerability are in [SECURITY.md](SEC
 **I deleted a file locally. Will it come back?** Not from a pull: a change made only on your side is never reverted. The next push removes the file from the gist. In the other direction, a file deleted remotely is removed locally only with `pull --prune`.
 
 **How do I get an older version back?** Look in `gist-sync-backups/` for files a pull replaced, or in the gist's revision history on GitHub.
+
+**Will it work on a machine with another username?** Yes for the agent dir and for the home path in text files, which becomes that machine's home on pull. A root still has to be added there with `roots add` (use `roots export` for the commands), and any other hardcoded path in a file is copied as written. Push warns about leftover `/Users/<name>` and `/home/<name>` paths.
 
 **Does it sync my sessions?** No. `sessions/**` is excluded by default, along with other bulky or per-machine directories.
 

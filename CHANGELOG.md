@@ -5,8 +5,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+
+- A `gist-sync.json` that is not valid JSON, is not a JSON object, or has an invalid `gistId`, and a `gist-sync.state.json` that is unreadable or has an invalid shape, now stop the command with `BAD_CONFIG` and are left untouched. They used to read as empty, which dropped the linked `gistId` (so `init` would create a second gist), let `roots add` overwrite the file with defaults, and turned every file into a conflict when the state was lost. `init` reads the state before it creates a gist. Other config fields still fall back to their defaults one by one. The `checkOnStart` probe swallows the error like any other, so a corrupt config turns it off silently until the next command reports it.
+
 ### Added
 
+- Home paths in text files are stored as the placeholder `{{pi-gist-sync:home}}` and expanded to the receiving machine's home on pull, so one gist serves machines with different homes. Pull writes a file only when it would push back to the same bytes; otherwise it skips and reports it (this home already written out in the text, the token inside a longer name, or a home that cannot hold the token), and `homeExclude` pulls it as written. Upgrade every machine before the first push: an older version writes the token into files literally. Saved digests from before the upgrade are rebased for files that are unchanged locally, so a remote change to them pulls instead of conflicting. Applies to the agent dir and to roots. A file that already contains the placeholder text is withheld on push, `push` warns about other `/Users/<name>` or `/home/<name>` paths it cannot cover, and the new `homeExclude` config list keeps chosen files byte for byte. The first push after upgrading re-uploads files that name your home.
+- `/gist-sync roots export` prints the `roots add` commands that recreate the configured roots on another machine, plus `include`, `exclude` and `homeExclude` entries that differ from the defaults.
+- README section "Moving to another machine".
 - Configurable roots for syncing selected files outside the agent dir under `@name/` paths. Root mappings stay local, and every pulled root file is approval-gated with its destination shown.
 - `/gist-sync roots [add <name> <dir> <glob...> | remove <name>]`. `roots add` refuses a catch-all include on `~/.config`, `~/.ssh`, `~/.aws`, `~/.kube`, `~/.docker` and `~/.gnupg`.
 - `status` and `pull` print a `roots add` hint for remote roots this machine has not configured.
