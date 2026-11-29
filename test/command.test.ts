@@ -1419,6 +1419,12 @@ describe("roots export", () => {
     assert.ok(!text.includes("settings.json,"), "a default entry is not repeated");
   });
 
+  it("lists blocked packages beyond the default, and leaves the default out", async () => {
+    const { note } = await exportFrom({ blockedPackages: ["npm:@narumitw/pi-sync", "npm:extra", "git:github.com/o/r"] });
+    assert.match(note!.message, /# also add to "blockedPackages" in gist-sync\.json \(not in the defaults\): npm:extra, git:github\.com\/o\/r/);
+    assert.ok(!note!.message.includes("pi-sync"), "the default is not repeated");
+  });
+
   it("says why a root with a space or a leading dash cannot be printed as a command", async () => {
     const { note } = await exportFrom({ roots: { odd: { dir: "/opt/my tools", include: ["a"], exclude: [] }, dash: { dir: "/opt/d", include: ["-x"], exclude: [] } } });
     const lines = note!.message.split("\n");

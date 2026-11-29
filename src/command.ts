@@ -3,7 +3,7 @@ import { readFile, realpath } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_EXCLUDE, DEFAULT_INCLUDE, loadConfig, resolveAgentDir, saveConfig } from "./config.ts";
+import { DEFAULT_BLOCKED_PACKAGES, DEFAULT_EXCLUDE, DEFAULT_INCLUDE, loadConfig, resolveAgentDir, saveConfig } from "./config.ts";
 import { createGistClient, resolveToken } from "./gist-client.ts";
 import { expandHome, ROOT_NAME, resolveRoots } from "./roots.ts";
 import { sync } from "./sync.ts";
@@ -434,6 +434,7 @@ async function exportRoots(args: readonly string[], ctx: { agentDir: string; hom
     ["include", extras(config.include, DEFAULT_INCLUDE)],
     ["exclude", extras(config.exclude, DEFAULT_EXCLUDE)],
     ["homeExclude", config.homeExclude],
+    ["blockedPackages", extras(config.blockedPackages, DEFAULT_BLOCKED_PACKAGES)],
   ] as const) {
     if (list.length > 0) lines.push(`# also add to "${field}" in gist-sync.json (not in the defaults): ${oneLine(list.join(", "))}`);
   }

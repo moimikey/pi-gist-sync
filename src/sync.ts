@@ -27,7 +27,7 @@ import { isRootCredential, ROOT_NAME, ROOT_PREFIX, resolveRoots, splitRootPath }
 import type { ResolvedRoot, RootProblem } from "./roots.ts";
 import { isNativeBinary, listCandidates, listRootCandidates, scanAgentDir, scanRoot } from "./scan.ts";
 import { detectSecrets } from "./secrets.ts";
-import { canonicalSettings, mergeMachineLocal, parseSettings, unsafeSettingsChanges } from "./settings-merge.ts";
+import { blockedPackagesIn, canonicalSettings, mergeSettings, parseSettings, unsafeSettingsChanges } from "./settings-merge.ts";
 import {
   GistSyncError,
   MANIFEST_FILE,
@@ -182,7 +182,7 @@ interface LocalFile {
   legacy?: Uint8Array;
 }
 
-function canonicalBytes(path: string, bytes: Uint8Array): Uint8Array {
+function canonicalBytes(path: string, bytes: Uint8Array, blocked: readonly string[]): Uint8Array {
   if (path !== SETTINGS_FILE) return bytes;
   let text: string;
   try {
@@ -190,7 +190,7 @@ function canonicalBytes(path: string, bytes: Uint8Array): Uint8Array {
   } catch {
     return bytes;
   }
-  const canon = canonicalSettings(text);
+  const canon = canonicalSettings(text, blocked);
   return canon === text ? bytes : new Uint8Array(Buffer.from(canon, "utf8"));
 }
 
@@ -257,7 +257,7 @@ async function scanLocal(
   roots: ReadonlyMap<string, ResolvedRoot>,
 ): Promise<LocalScan> {
   // The scanner sees the bytes that would be uploaded, so a stripped machine-local key never flags the file.
-  const agent = await scanAgentDir(env.agentDir, config, (bytes, path) => detectSecrets(canonicalBytes(path, bytes)));
+  const agent = await scanAgentDir(env.agentDir, config, (bytes, path) => detectSecrets(canonicalBytes(path, bytes, config.blockedPackages)));
   const found: ScannedFile[] = [];
   const skipped: SkippedFile[] = [];
   // Agent-dir `@` entries are reported but must not shadow a root's remote files.
@@ -297,7 +297,7 @@ async function scanLocal(
       skipped.push({ path: f.path, reason: isCredential(where, f.path) ? "credential" : "secret-detected" });
       continue;
     }
-    let bytes = canonicalBytes(f.path, f.bytes);
+    let bytes = canonicalBytes(f.path, f.bytes, config.blockedPackages);
     let legacy: Uint8Array | undefined;
     const home = homeFor(env, config, f.path);
     if (home !== undefined && usableHome(home)) {
@@ -597,7 +597,7 @@ async function push(env: SyncEnv, opts: { force?: boolean; dryRun?: boolean }): 
   const { roots, problems } = await loadRoots(env, config);
   const scan = await scanLocal(env, config, roots);
   const scope: Scope = { config, agentDir: env.agentDir, roots, agentIds: await agentIdsOf(env.agentDir), skipped: scan.guards, refused: new Set() };
-  const notes = [...rootLines(problems), ...skippedLines(scan.skipped), ...portableWarning(scan.portable)];
+  const notes = [...rootLines(problems), ...skippedLines(scan.skipped), ...portableWarning(scan.portable), ...(await blockedNotes(env, config, []))];
 
   const locals = [...scan.files.values()].filter((f) => !outOfScope(scope, f.path));
   const auth = await authenticate(env, gistId, state, remote);
@@ -952,6 +952,22 @@ async function readLocalText(abs: string): Promise<string | undefined> {
   }
 }
 
+/**
+ * Blocked packages are never synced, but one already in this machine's settings.json keeps loading, and the
+ * sync never uninstalls it. `dropped` are the ones a pull kept out of settings.json; `applying` is true when
+ * that pull really writes settings.json (never on a dry run).
+ */
+async function blockedNotes(env: SyncEnv, config: SyncConfig, dropped: readonly string[], applying = false): Promise<string[]> {
+  const lines: string[] = [];
+  if (dropped.length > 0) lines.push(`Blocked package(s) in the gist, not applied: ${dropped.map(oneLine).join(", ")}`);
+  // A pull that writes settings.json replaces `packages` with the gist's, so nothing blocked stays here.
+  const here = applying ? [] : blockedPackagesIn(await readLocalText(join(env.agentDir, SETTINGS_FILE)), config.blockedPackages);
+  if (here.length > 0) {
+    lines.push(`Blocked package(s) in this machine's settings.json, kept out of the gist: ${here.map(oneLine).join(", ")}. Remove them with \`pi remove <source>\`.`);
+  }
+  return lines;
+}
+
 async function exists(abs: string): Promise<boolean> {
   try {
     await lstat(abs);
@@ -1101,6 +1117,8 @@ async function pull(
   // Verify every entry before touching disk: one bad digest means nothing is written.
   const ready = new Map<string, Ready>();
   const settingsKeys: string[] = [];
+  const dropped: string[] = [];
+  const cleaned = new Map<string, string>();
   const localSettings = planned.includes(SETTINGS_FILE) ? await readLocalText(join(env.agentDir, SETTINGS_FILE)) : undefined;
   for (const path of planned) {
     const entry = own(remote.entries, path) as ManifestEntry;
@@ -1138,9 +1156,16 @@ async function pull(
       if (parseSettings(remoteText) === undefined) {
         throw bad("settings.json in the gist is not a valid JSON object. Nothing was written.");
       }
-      const merged = mergeMachineLocal(remoteText, localSettings);
+      const { text: merged, dropped: gone } = mergeSettings(remoteText, localSettings, config.blockedPackages);
+      dropped.push(...gone);
       settingsKeys.push(...unsafeSettingsChanges(localSettings, merged));
       bytes = new Uint8Array(Buffer.from(merged, "utf8"));
+      if (gone.length > 0) {
+        // The gist's digest still covers the blocked entries, so it would read as an edit of this file and
+        // turn the next gist change into a conflict. The cleaned file is what this machine would push.
+        const stored = canonicalBytes(path, bytes, config.blockedPackages);
+        cleaned.set(path, sha256Hex(home !== undefined && usableHome(home) ? abstractHome(stored, home) : stored));
+      }
     }
     if (own(view.target, path) === undefined && (await exists(view.targets.get(path) as string))) {
       throw new GistSyncError("CONFLICT", `${path} already exists locally but was not scanned (name clash by case, or created during the pull).`);
@@ -1170,7 +1195,7 @@ async function pull(
     undecryptable: view.undecryptable,
   };
 
-  const notes: string[] = [...rootLines(problems), ...unconfiguredLines(view.unconfigured)];
+  const notes: string[] = [...rootLines(problems), ...unconfiguredLines(view.unconfigured), ...(await blockedNotes(env, config, dropped, ready.has(SETTINGS_FILE) && !opts.dryRun))];
   if (localOnly.length > 0) notes.push(pathLine("Removed remotely, kept locally (use --prune to delete):", localOnly));
   if (view.undecryptable.length > 0) {
     notes.push(pathLine("Encrypted, skipped (set PI_GIST_SYNC_PASSPHRASE to decrypt):", view.undecryptable));
@@ -1192,6 +1217,7 @@ async function pull(
 
   const keep = (path: string) => outOfScope(view.scope, path);
   const nextFiles = nextBase(base, items, view.source, view.target, keep);
+  for (const [path, digest] of cleaned) if (applied.includes(path)) nextFiles[path] = digest;
 
   if (applied.length === 0) {
     await persistState(env, gistId, state, remote.revision, nextFiles, view.verified);
@@ -1278,7 +1304,7 @@ async function status(env: SyncEnv): Promise<StatusResult> {
     lines.push(`${view.undecryptable.length} encrypted file(s) not compared: set PI_GIST_SYNC_PASSPHRASE.`);
   }
   if (view.unverified) lines.push("Manifest signature not checked: set PI_GIST_SYNC_PASSPHRASE to verify it.");
-  lines.push(...rootLines(problems), ...unconfiguredLines(view.unconfigured));
+  lines.push(...rootLines(problems), ...unconfiguredLines(view.unconfigured), ...(await blockedNotes(env, config, [])));
   const result: StatusResult = {
     lines,
     skipped: scan.skipped,
@@ -1362,6 +1388,7 @@ async function unlink(env: SyncEnv): Promise<void> {
     include: config.include,
     exclude: config.exclude,
     homeExclude: config.homeExclude,
+    blockedPackages: config.blockedPackages,
     credentials: config.credentials,
     maxFileBytes: config.maxFileBytes,
     checkOnStart: config.checkOnStart,

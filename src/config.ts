@@ -48,6 +48,9 @@ export const PORTABLE_EXCLUDE: readonly string[] = Object.freeze([
   "**/.ruff_cache/**",
 ]);
 
+/** Two sync tools on one machine fight over the same files. */
+export const DEFAULT_BLOCKED_PACKAGES: readonly string[] = Object.freeze(["npm:@narumitw/pi-sync"]);
+
 export const DEFAULT_EXCLUDE: readonly string[] = Object.freeze([
   ...PORTABLE_EXCLUDE,
   "*-cache.json",
@@ -150,6 +153,7 @@ export function defaultConfig(): SyncConfig {
     include: [...DEFAULT_INCLUDE],
     exclude: [...DEFAULT_EXCLUDE],
     homeExclude: [],
+    blockedPackages: [...DEFAULT_BLOCKED_PACKAGES],
     credentials: "skip",
     maxFileBytes: DEFAULT_MAX_FILE_BYTES,
     checkOnStart: false,
@@ -224,6 +228,7 @@ export async function loadConfig(agentDir: string): Promise<SyncConfig> {
   if (isStringArray(raw.include)) cfg.include = raw.include;
   if (isStringArray(raw.exclude)) cfg.exclude = raw.exclude;
   if (isStringArray(raw.homeExclude)) cfg.homeExclude = raw.homeExclude;
+  if (isStringArray(raw.blockedPackages)) cfg.blockedPackages = raw.blockedPackages;
   if (raw.credentials === "skip" || raw.credentials === "encrypt") {
     cfg.credentials = raw.credentials as CredentialMode;
   }
@@ -264,6 +269,7 @@ export async function saveConfig(agentDir: string, cfg: SyncConfig): Promise<voi
     include: cfg.include,
     exclude: cfg.exclude,
     homeExclude: cfg.homeExclude,
+    blockedPackages: cfg.blockedPackages,
     credentials: cfg.credentials,
     maxFileBytes: cfg.maxFileBytes,
     checkOnStart: cfg.checkOnStart,

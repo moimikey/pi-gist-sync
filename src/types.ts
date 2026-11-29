@@ -51,6 +51,8 @@ export interface SyncConfig {
   exclude: string[];
   /** Gist paths (agent dir or `@root/...`) whose text keeps its home path as written instead of using the placeholder. */
   homeExclude: string[];
+  /** Package sources (`npm:name`, `git:host/owner/repo`, version or ref ignored; `https://`, `git://`, `ssh://` and `git:git@host:` forms of the same host and repo match too, but not the `git:o/r` shorthand) that never travel in settings.json. */
+  blockedPackages: string[];
   /** What to do with credential files and files flagged by the secret scanner. */
   credentials: CredentialMode;
   /** Files larger than this are skipped with a warning. Default 1 MiB. */
