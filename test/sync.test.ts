@@ -8,6 +8,7 @@ import { encodePath } from "../src/codec.ts";
 import { BACKUP_DIR, CONFIG_FILE, loadConfig, loadState, saveConfig, saveState, STATE_FILE } from "../src/config.ts";
 import { deriveKey, manifestMac } from "../src/crypto.ts";
 import { manifestSigningText, parseManifest, serializeManifest } from "../src/manifest.ts";
+import { HOME_TOKEN } from "../src/home.ts";
 import { sync } from "../src/sync.ts";
 import {
   GistSyncError,
@@ -2407,3 +2408,286 @@ describe("roots", () => {
   });
 });
 
+
+// ---- portable home paths --------------------------------------------------------------
+
+describe("portable home paths", () => {
+  interface Homed extends Machine {
+    home: string;
+  }
+
+  // Each machine gets its own temp agent dir and temp home, so `home` differs the way two users' homes do.
+  async function homed(fake: Fake, patch: Partial<SyncConfig> = {}): Promise<Homed> {
+    const dir = await tmp();
+    const home = await tmp();
+    await mkdir(join(home, ".local", "bin"), { recursive: true });
+    await setConfig(dir, { roots: { "local-bin": { dir: "~/.local/bin", include: ["*"], exclude: [] } }, ...patch });
+    return { dir, home, env: { ...envFor(dir, fake), home } };
+  }
+
+  async function homedPair(patch: Partial<SyncConfig> = {}, patchB: Partial<SyncConfig> = patch) {
+    const fake = createFake();
+    const a = await homed(fake, patch);
+    const { gistId } = await sync.init(a.env, {});
+    const b = await homed(fake, patchB);
+    await sync.init(b.env, { gistId });
+    return { fake, a, b, gistId };
+  }
+
+  const remoteText = (fake: Fake, gistId: string): string => Object.values((fake.gists.get(gistId) as FakeData).files).join("\n");
+
+  it("stores the home as a placeholder and expands it to the other machine's home on pull", async () => {
+    const { fake, a, b, gistId } = await homedPair();
+    await put(a.dir, { "AGENTS.md": `notes in ${a.home}/notes, root ${a.home}.\n`, "bin/run.sh": `#!/bin/sh\ncd ${a.home}/proj\n` });
+    await put(a.home, { ".local/bin/piwt": `#!/bin/sh\nPATH=${a.home}/.local/bin:$PATH\n` });
+    const res = await sync.push(a.env, {});
+    assert.ok(res.lines.some((l) => l.startsWith(`Home path stored as ${HOME_TOKEN} in 3 file(s):`)), res.lines.join("\n"));
+    const stored = remoteText(fake, gistId);
+    assert.ok(!stored.includes(a.home), "the gist never holds a machine's home");
+    assert.ok(stored.includes(`notes in ${HOME_TOKEN}/notes, root ${HOME_TOKEN}.`));
+
+    await pull(b.env, {});
+    assert.equal(await readFile(join(b.dir, "AGENTS.md"), "utf8"), `notes in ${b.home}/notes, root ${b.home}.\n`);
+    assert.equal(await readFile(join(b.dir, "bin", "run.sh"), "utf8"), `#!/bin/sh\ncd ${b.home}/proj\n`);
+    assert.equal(await readFile(join(b.home, ".local/bin/piwt"), "utf8"), `#!/bin/sh\nPATH=${b.home}/.local/bin:$PATH\n`);
+  });
+
+  it("is idempotent: after a pull both machines read as in sync and a push is a no-op", async () => {
+    const { a, b } = await homedPair();
+    await put(a.dir, { "AGENTS.md": `x ${a.home}/y\n` });
+    await sync.push(a.env, {});
+    await pull(b.env, {});
+    for (const m of [a, b]) {
+      assert.deepEqual((await sync.status(m.env)).lines.slice(-1), ["In sync."]);
+    }
+    assert.equal((await sync.push(b.env, {})).noop, true);
+    assert.equal((await sync.push(a.env, {})).noop, true);
+  });
+
+  it("reaches the same digest from both homes, so a change on one side is a plain update on the other", async () => {
+    const { a, b } = await homedPair();
+    await put(a.dir, { "AGENTS.md": `x ${a.home}/y\n` });
+    await sync.push(a.env, {});
+    await pull(b.env, {});
+    await put(b.dir, { "AGENTS.md": `x ${b.home}/y and more\n` });
+    const res = await sync.push(b.env, {});
+    assert.deepEqual(res.updated, ["AGENTS.md"]);
+    await pull(a.env, {});
+    assert.equal(await readFile(join(a.dir, "AGENTS.md"), "utf8"), `x ${a.home}/y and more\n`);
+  });
+
+  it("homeExclude keeps a file as written, on both push and pull", async () => {
+    const { fake, a, b, gistId } = await homedPair({ homeExclude: ["AGENTS.md"] });
+    await put(a.dir, { "AGENTS.md": `x ${a.home}/y\n`, "CLAUDE.md": `x ${a.home}/y\n` });
+    await sync.push(a.env, {});
+    const files = (fake.gists.get(gistId) as FakeData).files;
+    assert.ok(files["AGENTS.md"]?.includes(a.home), "excluded file is stored verbatim");
+    assert.ok(files["CLAUDE.md"]?.includes(HOME_TOKEN), "its neighbour is not");
+    await pull(b.env, {});
+    assert.equal(await readFile(join(b.dir, "AGENTS.md"), "utf8"), `x ${a.home}/y\n`);
+    assert.equal(await readFile(join(b.dir, "CLAUDE.md"), "utf8"), `x ${b.home}/y\n`);
+  });
+
+  it("warns when a hardcoded home that is not this machine's stays in a file", async () => {
+    const { a } = await homedPair();
+    await put(a.dir, { "AGENTS.md": "cd /Users/someone-else/x\n", "CLAUDE.md": `cd ${a.home}/x\n` });
+    const dry = await sync.push(a.env, { dryRun: true });
+    assert.ok(dry.lines.some((l) => l.startsWith("Warning: a hardcoded home path stays in") && l.includes("AGENTS.md")), dry.lines.join("\n"));
+    assert.ok(!dry.lines.some((l) => l.startsWith("Warning") && l.includes("CLAUDE.md")));
+    assert.ok(dry.lines.some((l) => l.startsWith(`Home path would be stored as ${HOME_TOKEN} in 1 file(s): CLAUDE.md`)));
+    const real = await sync.push(a.env, {});
+    assert.ok(real.lines.some((l) => l.startsWith("Warning: a hardcoded home path stays in")));
+    assert.equal((await sync.push(a.env, {})).lines.some((l) => l.startsWith("Warning")), true, "still warned when nothing changes");
+  });
+
+  it("a file already holding the placeholder text is withheld, and homeExclude lets it through verbatim", async () => {
+    const { fake, a, gistId } = await homedPair();
+    await put(a.dir, { "AGENTS.md": `literal ${HOME_TOKEN}\n`, "CLAUDE.md": "plain\n" });
+    const res = await sync.push(a.env, {});
+    assert.deepEqual(res.added, ["CLAUDE.md"]);
+    assert.ok(res.skipped.some((s) => s.path === "AGENTS.md" && s.reason === "unreadable" && s.detail?.includes("homeExclude")));
+    assert.ok(!remoteText(fake, gistId).includes("literal"));
+
+    await setConfig(a.dir, { homeExclude: ["AGENTS.md"] });
+    const again = await sync.push(a.env, {});
+    assert.deepEqual(again.added, ["AGENTS.md"]);
+    assert.ok(remoteText(fake, gistId).includes(`literal ${HOME_TOKEN}`));
+  });
+
+  it("leaves binary, non-UTF-8 and home-free files byte for byte", async () => {
+    const { a, b } = await homedPair();
+    const odd = new Uint8Array([0xff, 0xfe, 0x00, ...Buffer.from(a.home)]);
+    await put(a.dir, { "prompts/odd.md": odd, "prompts/plain.md": "nothing here\n" });
+    await sync.push(a.env, {});
+    await pull(b.env, {});
+    assert.deepEqual(new Uint8Array(await readFile(join(b.dir, "prompts/odd.md"))), odd);
+    assert.equal(await readFile(join(b.dir, "prompts/plain.md"), "utf8"), "nothing here\n");
+  });
+
+  it("settings.json gets the same treatment, merged with the receiving machine's local keys", async () => {
+    const { fake, a, b, gistId } = await homedPair();
+    await put(a.dir, { "settings.json": JSON.stringify({ theme: "dark", extra: `${a.home}/x` }) });
+    await put(b.dir, { "settings.json": JSON.stringify({ shellPath: "/bin/zsh" }) });
+    await sync.push(a.env, {});
+    assert.ok(remoteText(fake, gistId).includes(`${HOME_TOKEN}/x`));
+    await pull(b.env, { force: true });
+    const merged = JSON.parse(await readFile(join(b.dir, "settings.json"), "utf8"));
+    assert.deepEqual(merged, { theme: "dark", extra: `${b.home}/x`, shellPath: "/bin/zsh" });
+  });
+
+  it("the stored-in line counts only files the push uploads", async () => {
+    const { a } = await homedPair();
+    await put(a.dir, { "AGENTS.md": `x ${a.home}/y\n` });
+    await sync.push(a.env, {});
+    await put(a.dir, { "CLAUDE.md": `z ${a.home}/y\n` });
+    const res = await sync.push(a.env, {});
+    assert.deepEqual(res.added, ["CLAUDE.md"]);
+    assert.ok(res.lines.some((l) => l === `Home path stored as ${HOME_TOKEN} in 1 file(s): CLAUDE.md`), res.lines.join("\n"));
+    const none = await sync.push(a.env, {});
+    assert.ok(!none.lines.some((l) => l.startsWith("Home path")), "an unchanged file is not stored again");
+  });
+
+  it("refuses to pull a file that would not push back unchanged, and keeps reporting it", async () => {
+    // Two machines with the same home path (same user name on both) and a path another home left in the file.
+    const fake = createFake();
+    const same = await tmp();
+    const mk = async (): Promise<Homed> => {
+      const dir = await tmp();
+      await setConfig(dir, { roots: {} });
+      return { dir, home: same, env: { ...envFor(dir, fake), home: same } };
+    };
+    const a = await mk();
+    const { gistId } = await sync.init(a.env, {});
+    const b = await mk();
+    await sync.init(b.env, { gistId });
+    // a pushes from a different home, so the literal `same` path in the text is foreign to it
+    const other = await tmp();
+    await put(a.dir, { "AGENTS.md": `cd ${same}/x\n`, "CLAUDE.md": "fine\n" });
+    await sync.push({ ...a.env, home: other }, {});
+
+    const dry = await sync.pull(b.env, { dryRun: true, confirm: approve });
+    assert.ok(dry.lines.some((l) => l.startsWith("Skipped AGENTS.md: unreadable") && l.includes("homeExclude")), dry.lines.join("\n"));
+    const res = await pull(b.env, {});
+    assert.equal(await readFile(join(b.dir, "CLAUDE.md"), "utf8"), "fine\n");
+    await assert.rejects(readFile(join(b.dir, "AGENTS.md"), "utf8"));
+    assert.ok(res.skipped.some((s) => s.path === "AGENTS.md"));
+    // not applied, so the base is unchanged and it is still reported, never written
+    const again = await pull(b.env, {});
+    assert.ok(again.skipped.some((s) => s.path === "AGENTS.md"));
+    await assert.rejects(readFile(join(b.dir, "AGENTS.md"), "utf8"));
+    // homeExclude is the way through
+    await setConfig(b.dir, { homeExclude: ["AGENTS.md"] });
+    await pull(b.env, {});
+    assert.equal(await readFile(join(b.dir, "AGENTS.md"), "utf8"), `cd ${same}/x\n`);
+  });
+
+  it("on a home that cannot hold the token, nothing is rewritten and a stored token is not written out literally", async () => {
+    const { a, b } = await homedPair();
+    await put(a.dir, { "AGENTS.md": `x ${a.home}/y\n` });
+    await sync.push(a.env, {});
+    const win = { ...b.env, home: "C:\\Users\\bob" };
+    const res = await pull(win, {});
+    assert.ok(res.skipped.some((s) => s.path === "AGENTS.md" && s.reason === "unreadable"));
+    await assert.rejects(readFile(join(b.dir, "AGENTS.md"), "utf8"));
+    // pushing from such a machine does not withhold a file for containing the token text
+    await put(b.dir, { "NOTES.md": `has ${HOME_TOKEN}\n` });
+    const push = await sync.push(win, {});
+    assert.deepEqual(push.added, ["NOTES.md"]);
+  });
+
+  // Both machines share one home path, the way two users named alike do.
+  async function sameHomePair(patch: Partial<SyncConfig>) {
+    const fake = createFake();
+    const home = await tmp();
+    const mk = async (): Promise<Homed> => {
+      const dir = await tmp();
+      await setConfig(dir, { roots: {}, ...patch });
+      return { dir, home, env: { ...envFor(dir, fake), home } };
+    };
+    const a = await mk();
+    const { gistId } = await sync.init(a.env, {});
+    const b = await mk();
+    await sync.init(b.env, { gistId });
+    return { fake, a, b, gistId, home };
+  }
+
+  it("upgrade: a file saved raw and unchanged here, then changed remotely, pulls instead of conflicting", async () => {
+    const { a, b, home } = await sameHomePair({ homeExclude: ["AGENTS.md"] });
+    // Raw digests, as an older version saved them.
+    await put(a.dir, { "AGENTS.md": `x ${home}/y\n` });
+    await sync.push(a.env, {});
+    await pull(b.env, {});
+    for (const m of [a, b]) await setConfig(m.dir, { homeExclude: [] });
+
+    // a changes it and pushes the new, abstracted form; b has not synced since.
+    await put(a.dir, { "AGENTS.md": `x ${home}/y2\n` });
+    assert.deepEqual((await sync.push(a.env, {})).updated, ["AGENTS.md"]);
+    const st = await sync.status(b.env);
+    assert.deepEqual([st.behind, st.conflicts], [["AGENTS.md"], []], "b is behind, not in conflict");
+    await pull(b.env, {});
+    assert.equal(await readFile(join(b.dir, "AGENTS.md"), "utf8"), `x ${home}/y2\n`);
+    for (const m of [a, b]) assert.deepEqual((await sync.status(m.env)).lines.slice(-1), ["In sync."]);
+  });
+
+  it("upgrade: a file deleted from the gist since, and unchanged here, is a remote delete and not a conflict", async () => {
+    const { a, b, home } = await sameHomePair({ homeExclude: ["AGENTS.md"] });
+    await put(a.dir, { "AGENTS.md": `x ${home}/y\n`, "CLAUDE.md": "keep\n" });
+    await sync.push(a.env, {});
+    await pull(b.env, {});
+    for (const m of [a, b]) await setConfig(m.dir, { homeExclude: [] });
+    await rm(join(a.dir, "AGENTS.md"));
+    assert.deepEqual((await sync.push(a.env, {})).deleted, ["AGENTS.md"]);
+
+    const st = await sync.status(b.env);
+    assert.deepEqual([st.behind, st.conflicts], [["AGENTS.md"], []]);
+    const res = await pull(b.env, { prune: true });
+    assert.ok(res.lines.some((l) => l.includes("AGENTS.md")));
+    await assert.rejects(readFile(join(b.dir, "AGENTS.md"), "utf8"));
+    assert.deepEqual((await sync.status(b.env)).lines.slice(-1), ["In sync."]);
+  });
+
+  it("upgrade: a raw gist and an unchanged local file re-upload in the new form, and the other machine stays in sync", async () => {
+    const { fake, a, b, gistId, home } = await sameHomePair({ homeExclude: ["AGENTS.md"] });
+    await put(a.dir, { "AGENTS.md": `x ${home}/y\n` });
+    await sync.push(a.env, {});
+    await pull(b.env, {});
+    for (const m of [a, b]) await setConfig(m.dir, { homeExclude: [] });
+    assert.deepEqual((await sync.push(a.env, {})).updated, ["AGENTS.md"]);
+    assert.ok(!(fake.gists.get(gistId) as FakeData).files["AGENTS.md"]?.includes(home));
+    for (const m of [a, b]) assert.deepEqual((await sync.status(m.env)).lines.slice(-1), ["In sync."]);
+  });
+
+  it("encrypted credentials get the same home rewrite and end in sync on both machines", async () => {
+    const fake = createFake();
+    const mk = async (): Promise<Homed> => {
+      const dir = await tmp();
+      const home = await tmp();
+      await setConfig(dir, { roots: {}, credentials: "encrypt" });
+      return { dir, home, env: { ...envFor(dir, fake, "correct horse battery"), home } };
+    };
+    const a = await mk();
+    const { gistId } = await sync.init(a.env, {});
+    const b = await mk();
+    await sync.init(b.env, { gistId });
+    await put(a.dir, { "auth.json": JSON.stringify({ file: `${a.home}/tok` }), "AGENTS.md": `x ${a.home}/y\n` });
+    await sync.push(a.env, {});
+    assert.ok(!remoteText(fake, gistId).includes(a.home), "nothing in the gist names the home, encrypted or not");
+    await pull(b.env, {});
+    assert.deepEqual(JSON.parse(await readFile(join(b.dir, "auth.json"), "utf8")), { file: `${b.home}/tok` });
+    for (const m of [a, b]) assert.deepEqual((await sync.status(m.env)).lines.slice(-1), ["In sync."]);
+    assert.equal((await sync.push(b.env, {})).noop, true);
+  });
+
+  it("a homeExclude file is not reported as unportable", async () => {
+    const { a } = await homedPair({ homeExclude: ["AGENTS.md"] });
+    await put(a.dir, { "AGENTS.md": "cd /Users/someone-else/x\n" });
+    const res = await sync.push(a.env, { dryRun: true });
+    assert.ok(!res.lines.some((l) => l.startsWith("Warning: a hardcoded home path")), res.lines.join("\n"));
+  });
+
+  it("unlink keeps homeExclude", async () => {
+    const { a } = await homedPair({ homeExclude: ["AGENTS.md"] });
+    await sync.unlink(a.env);
+    assert.deepEqual((await loadConfig(a.dir)).homeExclude, ["AGENTS.md"]);
+  });
+});

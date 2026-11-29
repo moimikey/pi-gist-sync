@@ -149,6 +149,7 @@ export function defaultConfig(): SyncConfig {
     roots: {},
     include: [...DEFAULT_INCLUDE],
     exclude: [...DEFAULT_EXCLUDE],
+    homeExclude: [],
     credentials: "skip",
     maxFileBytes: DEFAULT_MAX_FILE_BYTES,
     checkOnStart: false,
@@ -222,6 +223,7 @@ export async function loadConfig(agentDir: string): Promise<SyncConfig> {
   cfg.roots = parseRoots(raw.roots);
   if (isStringArray(raw.include)) cfg.include = raw.include;
   if (isStringArray(raw.exclude)) cfg.exclude = raw.exclude;
+  if (isStringArray(raw.homeExclude)) cfg.homeExclude = raw.homeExclude;
   if (raw.credentials === "skip" || raw.credentials === "encrypt") {
     cfg.credentials = raw.credentials as CredentialMode;
   }
@@ -261,6 +263,7 @@ export async function saveConfig(agentDir: string, cfg: SyncConfig): Promise<voi
     roots,
     include: cfg.include,
     exclude: cfg.exclude,
+    homeExclude: cfg.homeExclude,
     credentials: cfg.credentials,
     maxFileBytes: cfg.maxFileBytes,
     checkOnStart: cfg.checkOnStart,

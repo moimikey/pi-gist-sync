@@ -154,6 +154,15 @@ test("loadConfig refuses an unreadable config instead of dropping gistId", async
   }
 });
 
+test("homeExclude defaults to empty, round-trips, and falls back when it is not a string list", async () => {
+  const dir = await tempDir();
+  assert.deepEqual(defaultConfig().homeExclude, []);
+  await saveConfig(dir, { ...defaultConfig(), homeExclude: ["AGENTS.md", "bin/**"] });
+  assert.deepEqual((await loadConfig(dir)).homeExclude, ["AGENTS.md", "bin/**"]);
+  await writeFile(join(dir, CONFIG_FILE), JSON.stringify({ homeExclude: "AGENTS.md" }));
+  assert.deepEqual((await loadConfig(dir)).homeExclude, []);
+});
+
 test("loadConfig and loadState treat a missing file as a first run", async () => {
   const dir = await tempDir();
   assert.deepEqual(await loadConfig(dir), defaultConfig());
