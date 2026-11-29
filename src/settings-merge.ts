@@ -78,30 +78,89 @@ function stripMachineLocal(obj: JsonObject): void {
   for (const key of MACHINE_LOCAL_KEYS) delete obj[key];
 }
 
+// The package without its version or ref, so `npm:@scope/name@1` and `git:host/o/r@feature/x` match their
+// bare names. Git sources reduce to `git:host/owner/repo` whether written `git:`, `https://`, `ssh://` or
+// `git:git@host:owner/repo`, with or without `.git`. Pi trims after `npm:` and `git:`, and starts a ref at the
+// first `@` (or `#`) after the host.
+function packageName(source: string): string {
+  const s = source.trim().toLowerCase();
+  if (s.startsWith("npm:")) {
+    const spec = s.slice(4).trim();
+    // Start after the scope's own `@`.
+    const at = spec.indexOf("@", 1);
+    return `npm:${at < 0 ? spec : spec.slice(0, at)}`;
+  }
+  if (!s.startsWith("git:") && !/^(https?|ssh|git):\/\//.test(s)) return s;
+  const url = s.replace(/^git:(?!\/\/)\s*/, "");
+  const scheme = /^(https?|ssh|git):\/\//.test(url);
+  const path = url
+    .replace(/^(https?|ssh|git):\/\//, "")
+    .replace(/^[^/@]*@/, "")
+    // A port exists only after a scheme; in `host:123/r` the digits are an owner.
+    .replace(scheme ? /^([^/:]+):\d+(?=\/)/ : /^$/, "$1")
+    .replace(/^([^/:]+):/, "$1/");
+  const at = path.slice(path.indexOf("/") + 1).search(/[@#]/);
+  const repo = at < 0 ? path : path.slice(0, path.indexOf("/") + 1 + at);
+  return `git:${repo.replace(/(\.git)?\/*$/, "")}`;
+}
+
+function sourceOf(entry: unknown): string | undefined {
+  if (typeof entry === "string") return entry;
+  const source = typeof entry === "object" && entry !== null ? (entry as JsonObject).source : undefined;
+  return typeof source === "string" ? source : undefined;
+}
+
+/** Drops blocked entries from `packages` and returns their sources, as written, in order. */
+function stripBlocked(obj: JsonObject, blocked: readonly string[]): string[] {
+  if (blocked.length === 0 || !Array.isArray(obj.packages)) return [];
+  const names = new Set(blocked.map(packageName));
+  const removed: string[] = [];
+  obj.packages = obj.packages.filter((entry: unknown) => {
+    const source = sourceOf(entry);
+    if (source === undefined || !names.has(packageName(source))) return true;
+    removed.push(source);
+    return false;
+  });
+  return removed;
+}
+
+/** The blocked packages `settings.json` text lists, as written. Empty when it is missing or unparseable. */
+export function blockedPackagesIn(text: string | undefined, blocked: readonly string[]): string[] {
+  const obj = parseSettings(text);
+  return obj ? stripBlocked(obj, blocked) : [];
+}
+
 function render(obj: JsonObject): string {
   return `${JSON.stringify(obj, null, 2)}\n`;
 }
 
 /** Callers must reject invalid settings first: unparseable text comes back unchanged, machine-local keys included. */
-export function canonicalSettings(text: string): string {
+export function canonicalSettings(text: string, blocked: readonly string[] = []): string {
   const obj = parseSettings(text);
   if (!obj) return text;
   stripMachineLocal(obj);
+  stripBlocked(obj, blocked);
   return render(obj);
 }
 
-export function mergeMachineLocal(remoteText: string, localText: string | undefined): string {
+/** The remote's settings with this machine's own machine-local keys, and the blocked sources it dropped. */
+export function mergeSettings(
+  remoteText: string,
+  localText: string | undefined,
+  blocked: readonly string[] = [],
+): { text: string; dropped: string[] } {
   const remote = parseSettings(remoteText);
-  if (!remote) return remoteText;
+  if (!remote) return { text: remoteText, dropped: [] };
   // Remote's own machine-local keys are dropped too; only the local values survive
   stripMachineLocal(remote);
+  const dropped = stripBlocked(remote, blocked);
   const local = parseSettings(localText);
   if (local) {
     for (const key of MACHINE_LOCAL_KEYS) {
       if (Object.hasOwn(local, key)) remote[key] = local[key];
     }
   }
-  return render(remote);
+  return { text: render(remote), dropped };
 }
 
 // Code-unit order, so the key list reads the same on every machine.

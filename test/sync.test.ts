@@ -2691,3 +2691,132 @@ describe("portable home paths", () => {
     assert.deepEqual((await loadConfig(a.dir)).homeExclude, ["AGENTS.md"]);
   });
 });
+
+// ---- blocked packages ------------------------------------------------------------------
+
+describe("blocked packages", () => {
+  const BLOCKED = "npm:@narumitw/pi-sync@1.2.3";
+  const settings = (packages: string[], theme = "dark") => `${JSON.stringify({ theme, packages }, null, 2)}\n`;
+  const gistPackages = (fake: Fake, gistId: string): unknown => JSON.parse((fake.gists.get(gistId) as FakeData).files["settings.json"] as string).packages;
+
+  it("push keeps a blocked package out of the gist, leaves the local file alone, and says so", async () => {
+    const { fake, a, gistId } = await pair();
+    await put(a.dir, { "settings.json": settings(["npm:keep", BLOCKED]) });
+    const res = await sync.push(a.env, {});
+    assert.deepEqual(gistPackages(fake, gistId), ["npm:keep"]);
+    assert.deepEqual(JSON.parse(await read(a.dir, "settings.json")).packages, ["npm:keep", BLOCKED]);
+    assert.ok(res.lines.some((l) => l.includes("kept out of the gist") && l.includes(BLOCKED) && l.includes("pi remove")), res.lines.join("\n"));
+    // stable: the canonical form is what is compared, so a second push has nothing to do
+    assert.equal((await sync.push(a.env, {})).noop, true);
+  });
+
+  it("pull does not apply a blocked package and names it", async () => {
+    const { fake, a, b, gistId } = await pair();
+    // a has the block turned off, so it uploads the package
+    await setConfig(a.dir, { blockedPackages: [] });
+    await put(a.dir, { "settings.json": settings(["npm:keep", BLOCKED]) });
+    await sync.push(a.env, {});
+    assert.deepEqual(gistPackages(fake, gistId), ["npm:keep", BLOCKED]);
+
+    const res = await pull(b.env, {});
+    assert.deepEqual(JSON.parse(await read(b.dir, "settings.json")).packages, ["npm:keep"]);
+    assert.ok(res.lines.some((l) => l.startsWith("Blocked package(s) in the gist, not applied:") && l.includes(BLOCKED)), res.lines.join("\n"));
+
+    // the base is the cleaned file, so the gist's copy reads as behind and nothing reads as a local edit
+    const st = await sync.status(b.env);
+    assert.deepEqual(st.behind, ["settings.json"]);
+    assert.deepEqual(st.ahead, []);
+    assert.deepEqual(st.conflicts, []);
+    // nothing is edited here, so even a forced push has nothing to send
+    assert.equal((await sync.push(b.env, { force: true })).noop, true);
+    assert.deepEqual(gistPackages(fake, gistId), ["npm:keep", BLOCKED]);
+  });
+
+  it("a gist change after a pull that dropped a blocked package pulls, and does not conflict", async () => {
+    const { fake, a, b, gistId } = await pair();
+    await setConfig(a.dir, { blockedPackages: [] });
+    await put(a.dir, { "settings.json": settings(["npm:keep", BLOCKED], "dark") });
+    await sync.push(a.env, {});
+    await pull(b.env, {});
+
+    await put(a.dir, { "settings.json": settings(["npm:keep", BLOCKED], "light") });
+    await sync.push(a.env, {});
+
+    const res = await pull(b.env, { confirm: approve });
+    assert.deepEqual(res.applied, ["settings.json"]);
+    const local = JSON.parse(await read(b.dir, "settings.json"));
+    assert.deepEqual([local.theme, local.packages], ["light", ["npm:keep"]]);
+
+    // a local edit while the gist still holds the package is a real conflict, and push --force cleans the gist
+    await put(b.dir, { "settings.json": settings(["npm:keep"], "mine") });
+    assert.deepEqual((await sync.status(b.env)).conflicts, ["settings.json"]);
+    await sync.push(b.env, { force: true });
+    assert.deepEqual(gistPackages(fake, gistId), ["npm:keep"]);
+    assert.ok((await sync.status(b.env)).lines.includes("In sync."));
+  });
+
+  it("with credentials encrypted, a pull that drops a blocked package still converges and takes a later gist change", async () => {
+    const passphrase = "correct horse battery staple";
+    const { a, b } = await pair({ credentials: "encrypt", passphrase });
+    await setConfig(a.dir, { blockedPackages: [] });
+    await put(a.dir, { "settings.json": settings(["npm:keep", BLOCKED], "dark") });
+    await sync.push(a.env, {});
+    await pull(b.env, {});
+    assert.deepEqual(JSON.parse(await read(b.dir, "settings.json")).packages, ["npm:keep"]);
+    await put(a.dir, { "settings.json": settings(["npm:keep", BLOCKED], "light") });
+    await sync.push(a.env, {});
+    const res = await pull(b.env, { confirm: approve });
+    assert.deepEqual(res.applied, ["settings.json"]);
+    assert.equal(JSON.parse(await read(b.dir, "settings.json")).theme, "light");
+    assert.deepEqual((await sync.status(b.env)).conflicts, []);
+  });
+
+  it("a dry-run pull writes nothing, so it still warns about a blocked package in this machine's settings.json", async () => {
+    const { a, b } = await pair();
+    await put(a.dir, { "settings.json": settings(["npm:keep"], "dark") });
+    await sync.push(a.env, {});
+    await put(b.dir, { "settings.json": settings(["npm:keep", BLOCKED], "light") });
+    const res = await pull(b.env, { force: true, dryRun: true });
+    assert.ok(res.lines.some((l) => l.includes("this machine's settings.json") && l.includes(BLOCKED)), res.lines.join("\n"));
+    assert.deepEqual(JSON.parse(await read(b.dir, "settings.json")).packages, ["npm:keep", BLOCKED]);
+  });
+
+  it("a pull that writes settings.json removes a local blocked package and does not warn about it", async () => {
+    const { a, b } = await pair();
+    await put(a.dir, { "settings.json": settings(["npm:keep"], "dark") });
+    await sync.push(a.env, {});
+    await put(b.dir, { "settings.json": settings(["npm:keep", BLOCKED], "light") });
+    const res = await pull(b.env, { force: true });
+    assert.deepEqual(JSON.parse(await read(b.dir, "settings.json")).packages, ["npm:keep"]);
+    assert.ok(!res.lines.some((l) => l.includes("this machine's settings.json")), res.lines.join("\n"));
+  });
+
+  it("status warns about a blocked package that stays in this machine's settings.json", async () => {
+    const { a } = await pair();
+    await put(a.dir, { "settings.json": settings(["npm:keep", BLOCKED]) });
+    await sync.push(a.env, {});
+    const lines = (await sync.status(a.env)).lines;
+    assert.ok(lines.some((l) => l.includes("this machine's settings.json") && l.includes(BLOCKED)), lines.join("\n"));
+    assert.ok(lines.includes("In sync."));
+  });
+
+  it("a configured list replaces the default, and an empty one blocks nothing", async () => {
+    const { fake, a, gistId } = await pair();
+    await setConfig(a.dir, { blockedPackages: ["npm:other"] });
+    await put(a.dir, { "settings.json": settings(["npm:other@2", BLOCKED]) });
+    await sync.push(a.env, {});
+    assert.deepEqual(gistPackages(fake, gistId), [BLOCKED], "only the configured package is dropped");
+    await setConfig(a.dir, { blockedPackages: [] });
+    await sync.push(a.env, {});
+    assert.deepEqual(gistPackages(fake, gistId), ["npm:other@2", BLOCKED]);
+    assert.ok(!(await sync.status(a.env)).lines.some((l) => l.startsWith("Blocked")));
+  });
+
+  it("a fresh config blocks the other sync tool, and unlink keeps the list", async () => {
+    const { a } = await pair();
+    assert.deepEqual((await loadConfig(a.dir)).blockedPackages, ["npm:@narumitw/pi-sync"]);
+    await setConfig(a.dir, { blockedPackages: ["npm:x"] });
+    await sync.unlink(a.env);
+    assert.deepEqual((await loadConfig(a.dir)).blockedPackages, ["npm:x"]);
+  });
+});

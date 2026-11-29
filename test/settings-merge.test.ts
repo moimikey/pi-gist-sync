@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  blockedPackagesIn,
   canonicalSettings,
   changedSettingsKeys,
   MACHINE_LOCAL_KEYS,
-  mergeMachineLocal,
+  mergeSettings,
   parseSettings,
   SAFE_SETTINGS_KEYS,
   unsafeSettingsChanges,
 } from "../src/settings-merge.ts";
+
+const mergeMachineLocal = (remote: string, local: string | undefined, blocked: readonly string[] = []): string =>
+  mergeSettings(remote, local, blocked).text;
 
 const json = (o: unknown): string => JSON.stringify(o, null, 2);
 
@@ -215,4 +219,105 @@ test("the safe list holds only display or behavior keys, never code, path or net
   }
   for (const key of MACHINE_LOCAL_KEYS) assert.ok(!SAFE_SETTINGS_KEYS.includes(key), `${key} is machine-local`);
   assert.ok(SAFE_SETTINGS_KEYS.includes("theme"));
+});
+
+// ---- blocked packages ------------------------------------------------------------------
+
+const settingsWith = (packages: unknown): string => JSON.stringify({ theme: "dark", packages });
+const packagesOf = (text: string): unknown => parseSettings(text)?.packages;
+
+test("canonicalSettings drops blocked packages whatever their version, ref or npm and git spelling", () => {
+  const input = settingsWith([
+    "npm:keep",
+    "npm:@narumitw/pi-sync",
+    "npm:@narumitw/pi-sync@1.2.3",
+    { source: "npm:@NARUMITW/pi-sync@2", extensions: ["x"] },
+    "git:github.com/o/pi-sync@0123abc",
+    { source: "git:github.com/o/other@0123abc" },
+    "npm:@narumitw/pi-sync-extra",
+  ]);
+  const blocked = ["npm:@narumitw/pi-sync", "git:github.com/o/pi-sync"];
+  assert.deepEqual(packagesOf(canonicalSettings(input, blocked)), [
+    "npm:keep",
+    { source: "git:github.com/o/other@0123abc" },
+    "npm:@narumitw/pi-sync-extra",
+  ]);
+});
+
+test("a git source matches by host and repo whatever its scheme, .git suffix, or ref (a ref may hold a slash)", () => {
+  const blocked = ["git:github.com/o/r"];
+  const forms = [
+    "git:github.com/o/r",
+    "git:github.com/o/r@v1",
+    "git:github.com/o/r@feature/x",
+    "git:github.com/o/r.git@feature/x",
+    "git:GitHub.com/O/R",
+    "https://github.com/o/r",
+    "https://github.com/o/r.git@v1",
+    "git:https://github.com/o/r@v1",
+    "ssh://git@github.com/o/r.git",
+    "git:git@github.com:o/r@v1",
+    "git: github.com/o/r@v1",
+    "https://github.com/o/r#main",
+    "https://github.com/o/r#feature/x",
+    "git://github.com/o/r",
+    "git://github.com/o/r.git@v1",
+    "ssh://git@github.com:22/o/r.git",
+  ];
+  // an owner of digits is not a port when there is no scheme
+  assert.deepEqual(blockedPackagesIn(settingsWith(["git:git@github.com:123/r", "https://github.com/123/r", "ssh://git@github.com:22/123/r"]), ["git:github.com/123/r"]), [
+    "git:git@github.com:123/r",
+    "https://github.com/123/r",
+    "ssh://git@github.com:22/123/r",
+  ]);
+  for (const form of forms) assert.deepEqual(blockedPackagesIn(settingsWith([form]), blocked), [form], form);
+  // a blocked https form matches the git: form too
+  assert.deepEqual(blockedPackagesIn(settingsWith(["git:github.com/o/r@v1"]), ["https://github.com/o/r.git"]), ["git:github.com/o/r@v1"]);
+  for (const other of ["git:github.com/o/r2", "git:github.com/o/r/sub", "git:gitlab.com/o/r", "git:github.com/x/r", "npm:github.com/o/r", "./github.com/o/r", "git@github.com:o/r.git", "git:o/r", "git:github:o/r"]) {
+    assert.deepEqual(blockedPackagesIn(settingsWith([other]), blocked), [], other);
+  }
+});
+
+test("whitespace after the npm: or git: prefix, which Pi trims, does not hide a blocked package", () => {
+  const forms = ["npm: @narumitw/pi-sync", "npm:  @narumitw/pi-sync@1.0.0", "npm:\t@narumitw/pi-sync"];
+  for (const form of forms) assert.deepEqual(blockedPackagesIn(settingsWith([form]), ["npm:@narumitw/pi-sync"]), [form], form);
+  assert.deepEqual(blockedPackagesIn(settingsWith(["npm: x@1"]), ["npm:x"]), ["npm: x@1"]);
+  assert.deepEqual(mergeSettings(settingsWith(["npm:keep", "npm:x@1"]), undefined, ["npm:x"]).dropped, ["npm:x@1"]);
+  assert.deepEqual(blockedPackagesIn(settingsWith(["npm: other"]), ["npm:@narumitw/pi-sync"]), []);
+});
+
+test("a blocked list that matches nothing, or is empty, changes only what canonicalSettings always does", () => {
+  const input = settingsWith(["npm:a", { source: "npm:b@1" }]);
+  assert.equal(canonicalSettings(input, []), canonicalSettings(input));
+  assert.equal(canonicalSettings(input, ["npm:zzz"]), canonicalSettings(input));
+});
+
+test("blocking leaves other shapes of packages alone", () => {
+  for (const packages of [undefined, "npm:@narumitw/pi-sync", { source: "npm:@narumitw/pi-sync" }, [null, 3, {}, { source: 4 }]]) {
+    const input = JSON.stringify({ theme: "dark", packages });
+    assert.equal(canonicalSettings(input, ["npm:@narumitw/pi-sync"]), canonicalSettings(input), JSON.stringify(packages));
+  }
+});
+
+test("an unversioned scoped name keeps its scope when the version is cut", () => {
+  const text = settingsWith(["npm:@scope/name", "npm:@scope/name@1", "npm:name@2", "npm:@scope"]);
+  assert.deepEqual(blockedPackagesIn(text, ["npm:@scope/name"]), ["npm:@scope/name", "npm:@scope/name@1"]);
+  assert.deepEqual(blockedPackagesIn(text, ["npm:name"]), ["npm:name@2"]);
+  assert.deepEqual(blockedPackagesIn(text, ["npm:@scope"]), ["npm:@scope"]);
+});
+
+test("mergeMachineLocal drops blocked packages from the remote and never re-adds a local one", () => {
+  const remote = settingsWith(["npm:keep", "npm:@narumitw/pi-sync@1"]);
+  const local = JSON.stringify({ shellPath: "/bin/zsh", packages: ["npm:@narumitw/pi-sync", "npm:mine"] });
+  const merged = mergeMachineLocal(remote, local, ["npm:@narumitw/pi-sync"]);
+  assert.deepEqual(packagesOf(merged), ["npm:keep"]);
+  assert.equal(parseSettings(merged)?.shellPath, "/bin/zsh");
+});
+
+test("blockedPackagesIn lists what the text holds, as written, and is empty for missing or invalid text", () => {
+  const blocked = ["npm:@narumitw/pi-sync"];
+  assert.deepEqual(blockedPackagesIn(settingsWith(["npm:x", "npm:@narumitw/pi-sync@1"]), blocked), ["npm:@narumitw/pi-sync@1"]);
+  assert.deepEqual(blockedPackagesIn(undefined, blocked), []);
+  assert.deepEqual(blockedPackagesIn("{oops", blocked), []);
+  assert.deepEqual(blockedPackagesIn(settingsWith(["npm:@narumitw/pi-sync"]), []), []);
 });

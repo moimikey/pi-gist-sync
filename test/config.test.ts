@@ -163,6 +163,17 @@ test("homeExclude defaults to empty, round-trips, and falls back when it is not 
   assert.deepEqual((await loadConfig(dir)).homeExclude, []);
 });
 
+test("blockedPackages defaults to the other sync tool, round-trips, and falls back when it is not a string list", async () => {
+  const dir = await tempDir();
+  assert.deepEqual(defaultConfig().blockedPackages, ["npm:@narumitw/pi-sync"]);
+  await saveConfig(dir, { ...defaultConfig(), blockedPackages: ["npm:a", "git:github.com/o/r"] });
+  assert.deepEqual((await loadConfig(dir)).blockedPackages, ["npm:a", "git:github.com/o/r"]);
+  await saveConfig(dir, { ...defaultConfig(), blockedPackages: [] });
+  assert.deepEqual((await loadConfig(dir)).blockedPackages, []);
+  await writeFile(join(dir, CONFIG_FILE), JSON.stringify({ blockedPackages: "npm:a" }));
+  assert.deepEqual((await loadConfig(dir)).blockedPackages, ["npm:@narumitw/pi-sync"]);
+});
+
 test("loadConfig and loadState treat a missing file as a first run", async () => {
   const dir = await tempDir();
   assert.deepEqual(await loadConfig(dir), defaultConfig());

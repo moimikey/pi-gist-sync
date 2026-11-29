@@ -53,7 +53,7 @@ If the second machine already has its own `settings.json`, the first pull report
 | `/gist-sync scan` | Lists files in the agent dir and configured roots that your `include` and `exclude` globs do not match. Root paths use the `@name/rel` form. |
 | `/gist-sync roots` | Lists configured roots and whether each one resolves. |
 | `/gist-sync roots add <name> <dir> <glob...>` | Adds a root. `<name>` is 1 to 32 of `a-z`, `0-9` and `-`, starting with a letter or digit. `<dir>` must be absolute or start with `~/`. Refused if the name exists, if the dir fails a boundary check, if it would break another root, or if a catch-all glob (first segment `*` or `**`) targets `~/.config`, `~/.ssh`, `~/.aws`, `~/.kube`, `~/.docker` or `~/.gnupg`. Its exclude list starts empty; edit `gist-sync.json` to add excludes. |
-| `/gist-sync roots export` | Prints the `roots add` commands that recreate your roots on another machine (a dir under this home is written with `~`), plus the `include`, `exclude` and `homeExclude` entries that differ from the defaults. Changes nothing. |
+| `/gist-sync roots export` | Prints the `roots add` commands that recreate your roots on another machine (a dir under this home is written with `~`), plus the `include`, `exclude`, `homeExclude` and `blockedPackages` entries added beyond the defaults (a default you removed, such as `blockedPackages` set to `[]`, is not printed, so set it again by hand). Changes nothing. |
 | `/gist-sync roots remove <name>` | Removes a root from local config only. It does not change gist contents or local files. |
 | `/gist-sync unlink` | Clears the linked gist ID and the sync state. Never touches the gist or your local files. |
 | `/gist-sync help` | Shows usage. This is the default; an unknown subcommand shows it too. |
@@ -186,6 +186,19 @@ When a text file names this machine's home dir (`/Users/mikey/.pi/agent/x`), pus
 |---|---|
 | Installed packages | The package list lives in `settings.json` (`packages` and `extensions`), so it syncs with that file. Pi reinstalls missing packages on its next start or on `/reload`. The `npm/` and `git/` directories are excluded by default, so installed package copies stay out of the gist. |
 | Local extension source | Files under `extensions/` sync as ordinary files. |
+| Blocked packages | Sources listed in `blockedPackages` (default: `npm:@narumitw/pi-sync`, another sync tool) are left out of `packages` in both directions. See "Blocked packages". |
+
+### Blocked packages
+
+Pi reports some clashes only after both extensions have loaded (a tool name, a CLI flag, an MCP server name, or a shortcut or command that collides with a built-in; a duplicate skill name keeps the first one found). It has no list of packages known to clash. `blockedPackages` is that list, kept in your local `gist-sync.json` so the gist cannot add or remove entries.
+
+| Where | What a blocked package does |
+|---|---|
+| Push | Dropped from `packages` in the copy that is uploaded. Your local `settings.json` is not changed. |
+| Pull | Dropped from the gist's `packages` before `settings.json` is written, and named in the output. A pull that writes `settings.json` replaces `packages` with the gist's, so a blocked package already listed on this machine is removed from the file too. |
+| `status`, `push`, a dry-run pull, and a pull that does not write `settings.json` | Warn when this machine's own `settings.json` still lists one, with `pi remove <source>` as the way to uninstall it. |
+
+A source matches by name, ignoring its version or ref: `npm:foo` blocks `npm:foo@1.2.3`, an object entry with that `source`, and a different case of the name; `git:github.com/o/r` blocks `git:github.com/o/r@<sha>` or `@feature/x`, and the same repo written as `https://github.com/o/r`, `ssh://git@github.com/o/r.git` or `git:git@github.com:o/r`. `npm:foo` does not block `npm:foo-extra`. Other spellings Pi accepts for a git repo, such as the `git:o/r` and `git:github:o/r` shorthands, are not recognized, nor are URLs with extra path segments (`/tree/main`) or a `www.` host: list those sources as written. A local path matches only its own text, compared without regard to case. Syncing never uninstalls a package: pulling only keeps it out of the file, and Pi may still hold an installed copy until you run `pi remove`. If the gist still lists a blocked package, `status` keeps listing `settings.json` as Behind after a pull, and a pull only rewrites the same cleaned file, until the gist's copy is replaced. That happens when another machine pushes a `settings.json` without the package, or when you edit `settings.json` here and run `/gist-sync push --force` (the edit makes it a conflict, which `--force` settles in favor of this machine). A plain push with no edit finds nothing to push. A gist change in the meantime still pulls normally, but a local edit to `settings.json` is a conflict until then. Setting `blockedPackages` to `[]` turns the check off, and a list you set replaces the default.
 
 ## Approval gate
 
@@ -208,6 +221,7 @@ Settings live in `gist-sync.json` in the agent dir. It is machine-local and neve
 | `gistId` | none | The linked gist. Set by `init`, cleared by `unlink`. |
 | `roots` | `{}` | Local-only map of root names to `{ dir, include, exclude }`; each `include` must contain at least one glob. See "Roots". |
 | `include` | the globs in "What syncs" | Paths to sync. |
+| `blockedPackages` | `["npm:@narumitw/pi-sync"]` | Package sources that never travel in `settings.json`. See "Blocked packages". |
 | `homeExclude` | `[]` | Gist paths (agent dir, or `@root/rel`) whose text keeps its home path exactly as written. See "Home paths". |
 | `exclude` | the default exclusions | Paths to leave out, applied after `include`. |
 | `credentials` | `"skip"` | `"skip"` or `"encrypt"`. See the security model. |
