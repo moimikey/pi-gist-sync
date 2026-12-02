@@ -77,4 +77,4 @@ Maintainers only.
 3. Update the `[Unreleased]` and `[x.y.z]` links at the bottom of `CHANGELOG.md`.
 4. Commit on `main`, tag `vx.y.z` and push the tag.
 
-The release workflow fails if the tag is not on `main` or differs from the `package.json` version. A check job with no secrets runs `npm run check`, then a separate job publishes to npm with provenance. A tag with a hyphen, such as `v0.2.0-rc.1`, publishes to the `next` dist-tag instead of `latest`.
+The release workflow fails if the tag is not on `main` or differs from the `package.json` version. A check job with no secrets runs `npm run check`, then a separate job publishes to npm with provenance. A tag with a hyphen, such as `v0.2.0-rc.1`, publishes to the `next` dist-tag instead of `latest`. With no `NPM_TOKEN` repo secret the publish job warns, publishes nothing and still ends green: add the secret, then re-run the job.
