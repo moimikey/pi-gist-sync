@@ -197,7 +197,7 @@ Commands: `/gist-sync init [gist-id] [--yes]`, `status`, `push [--force] [--dry-
 - SECURITY: how to report privately (GitHub private vulnerability reporting), threat model summary, supported versions.
 - LICENSE: MIT, `Copyright (c) 2026 Michael Hertzberg`.
 - ci.yml: on push/PR to main; matrix Node 22 and 24; `npm ci`, `npm run typecheck`, `npm test`; pin actions by commit SHA with the tag in a comment; `npm ci --ignore-scripts`; `permissions: contents: read`.
-- release.yml: on tag `v*`; a `check` job with no secrets verifies the tag is on `main` and matches the package.json version, then runs `npm ci --ignore-scripts` and `npm run check`; a `publish` job (`needs: check`, `permissions: contents: read, id-token: write`, no install, no cache) runs `npm publish --provenance --access public --tag latest`, or `--tag next` for a tag containing a hyphen; uses `secrets.NPM_TOKEN`. Actions pinned by SHA.
+- release.yml: on tag `v*`; a `check` job with no secrets verifies the tag is on `main` and matches the package.json version, then runs `npm ci --ignore-scripts` and `npm run check`; a `publish` job (`needs: check`, `permissions: contents: read, id-token: write`, no install, no cache) runs `npm publish --provenance --access public --tag latest`, or `--tag next` for a tag containing a hyphen; uses `secrets.NPM_TOKEN`. With no token the publish step prints a warning annotation and a step summary, publishes nothing and exits 0, so the run is green without a package on npm. Actions pinned by SHA.
 - Do NOT claim features that are not in this spec. `package.json` `engines.node` matches Pi's own minimum (`>=22.19.0`).
 
 ## Verification

@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+
+- The release workflow's publish step skips with a warning and a step summary when the `NPM_TOKEN` secret is empty, instead of failing with `ENEEDAUTH`. The run then ends green with nothing published, so check the warning.
+
 ## [0.2.0] - 2026-11-29
 
 ### Fixed
