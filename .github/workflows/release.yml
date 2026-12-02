@@ -57,6 +57,16 @@ jobs:
       # The package ships source, so publishing needs no install and no build.
       - name: Publish (a prerelease tag such as v0.2.0-rc.1 goes to the next dist-tag)
         run: |
+          # Secrets cannot gate a step with if:, so test the env copy.
+          # A missing token is a skip, not a failure.
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            msg="NPM_TOKEN is not set, so $GITHUB_REF_NAME was NOT published"
+            msg="$msg to npm. Add the repo secret and re-run this job."
+            echo "::warning title=npm publish skipped::$msg"
+            echo "### npm publish skipped" >> "$GITHUB_STEP_SUMMARY"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           case "$GITHUB_REF_NAME" in
             *-*) dist_tag=next ;;
             *) dist_tag=latest ;;
