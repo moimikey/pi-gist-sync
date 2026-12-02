@@ -601,6 +601,10 @@ describe("pull", () => {
     await put(a.dir, { "skills/s.md": "2\n" });
     await sync.push(a.env, {});
     assert.equal((await pull(b.env, {})).needsReload, true);
+    // a module an extension imports changes what Pi runs, so a lib-only pull needs a reload too
+    await put(a.dir, { "lib/x.ts": "1\n" });
+    await sync.push(a.env, {});
+    assert.equal((await pull(b.env, { confirm: approve })).needsReload, true);
   });
 
   it("confirm sees code and unvetted files, and settings only when a non-display key changes", async () => {
@@ -2080,6 +2084,12 @@ describe("roots", () => {
       craft(v.fake, v.gistId, [{ path: "@x/extensions/e.ts", content: "export {};\n" }]);
       assert.equal((await pull(v.env, {})).needsReload, true);
     });
+
+    it("needsReload also follows lib/ inside the root", async () => {
+      const v = await victim({ x: { dir: "~/.local/bin", include: ["**"], exclude: [] } });
+      craft(v.fake, v.gistId, [{ path: "@x/lib/m.ts", content: "export {};\n" }]);
+      assert.equal((await pull(v.env, {})).needsReload, true);
+    });
   });
 
   it("backs up an overwritten root file under @name/ and prunes with the destination shown", async () => {
@@ -2279,6 +2289,19 @@ describe("roots", () => {
     assert.equal(tiers["bin/git"], "code");
     assert.equal(tiers["skills/s/run.sh"], "code");
     assert.equal(tiers["a0-notes.md"], "other");
+  });
+
+  it("a lib/ module an extension imports is code tier on pull", async () => {
+    const v = await victim();
+    craft(v.fake, v.gistId, [
+      { path: "lib/diag.ts", content: "export const diag = 1;\n" },
+      { path: "notes.md", content: "# n\n" },
+    ]);
+    const plans: PullPlan[] = [];
+    await pull(v.env, { confirm: confirmAll(plans) });
+    const tiers = Object.fromEntries((plans[0]?.review ?? []).map((r) => [r.path, r.tier]));
+    assert.equal(tiers["lib/diag.ts"], "code");
+    assert.equal(tiers["notes.md"], "other");
   });
 
   it("a native executable in the gist is never written, and its base is not advanced", async () => {

@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+
+- `lib/**` is in the default `include`, and `lib/` is code tier on pull and counts toward the reload offer. Extensions import it with relative paths (`../lib/x.ts`), so a machine that pulled the extension without `lib/` failed to load it. A `gist-sync.json` that sets `include` keeps it, so add `lib/**` to it on a machine linked before this change. A config with no `include` key takes the new default.
+
 ### Changed
 
 - The release workflow's publish step skips with a warning and a step summary when the `NPM_TOKEN` secret is empty, instead of failing with `ENEEDAUTH`. The run then ends green with nothing published, so check the warning.

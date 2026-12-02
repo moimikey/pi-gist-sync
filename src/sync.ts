@@ -165,7 +165,7 @@ function outOfScope(scope: Scope, path: string): boolean {
 
 function affectsReload(path: string): boolean {
   const lower = policyPath(path).toLowerCase();
-  if (["extensions/", "skills/", "prompts/", "themes/"].some((dir) => lower.startsWith(dir))) return true;
+  if (["extensions/", "lib/", "skills/", "prompts/", "themes/"].some((dir) => lower.startsWith(dir))) return true;
   return lower === SETTINGS_FILE || lower === "mcp.json" || INSTRUCTION_FILES.has(lower);
 }
 
@@ -1044,7 +1044,8 @@ function tierOf(path: string, mode: number | undefined): ReviewTier {
   // Pi puts <agentDir>/bin first on PATH for its bash tool, and any executable can be run.
   if (mode !== undefined && (mode & 0o111) !== 0) return "code";
   const lower = path.toLowerCase();
-  if (lower.startsWith("bin/") || lower.startsWith("extensions/") || lower === "mcp.json" || lower === "models.json" || lower === SETTINGS_FILE) return "code";
+  // lib/ holds modules that extensions import, so it runs as code too.
+  if (lower.startsWith("bin/") || lower.startsWith("lib/") || lower.startsWith("extensions/") || lower === "mcp.json" || lower === "models.json" || lower === SETTINGS_FILE) return "code";
   if (["skills/", "agents/", "prompts/"].some((dir) => lower.startsWith(dir)) || INSTRUCTION_FILES.has(lower)) {
     return "instructions";
   }
