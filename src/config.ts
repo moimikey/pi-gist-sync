@@ -27,6 +27,8 @@ export const DEFAULT_INCLUDE: readonly string[] = Object.freeze([
   "themes/**",
   "agents/**",
   "bin/**",
+  // helpers that extensions import with a relative path such as ../lib/x.ts
+  "lib/**",
   // third-party extension config such as mcp-adapter.json
   "*.json",
   "*.md",

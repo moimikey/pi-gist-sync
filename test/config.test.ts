@@ -354,7 +354,7 @@ test("PORTABLE_EXCLUDE is the non agent-dir part of DEFAULT_EXCLUDE", () => {
 });
 
 test("default lists carry the roots-era additions", () => {
-  for (const g of ["bin/**", "*/settings.json"]) assert.ok(DEFAULT_INCLUDE.includes(g), g);
+  for (const g of ["bin/**", "lib/**", "*/settings.json"]) assert.ok(DEFAULT_INCLUDE.includes(g), g);
   for (const g of [
     "bin/fd", "bin/rg", "bin/fd.exe", "bin/rg.exe", "**/last-seen-version.json", "**/changelog-state.json",
     "ayu/**", "pi-herdsman/**", "missions/**", "pi-warden/**", "pi-sync/**", "pi-cache-optimizer-stats.d/**",
