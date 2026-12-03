@@ -1,6 +1,6 @@
 {
   "name": "pi-gist-sync",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Pi extension that syncs your Pi agent config (settings, extensions, skills, prompts, themes) through a multi-file GitHub Gist.",
   "keywords": ["pi-package", "pi-extension", "pi", "gist", "sync", "settings", "backup"],
   "license": "MIT",
