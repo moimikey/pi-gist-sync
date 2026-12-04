@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
 ### Added
 
 - `lib/**` is in the default `include`, and `lib/` is code tier on pull and counts toward the reload offer. Extensions import it with relative paths (`../lib/x.ts`), so a machine that pulled the extension without `lib/` failed to load it. A `gist-sync.json` that sets `include` keeps it, so add `lib/**` to it on a machine linked before this change. A config with no `include` key takes the new default.
@@ -66,6 +68,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Token lookup from `PI_GIST_SYNC_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth token`.
 - Zero runtime dependencies.
 
-[Unreleased]: https://github.com/moimikey/pi-gist-sync/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/moimikey/pi-gist-sync/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/moimikey/pi-gist-sync/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/moimikey/pi-gist-sync/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/moimikey/pi-gist-sync/releases/tag/v0.1.0
